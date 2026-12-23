@@ -1,5 +1,5 @@
 shiny>=1.0
-q2dash
+q2dash==0.1.1
 posit-sdk
 databricks-sdk
 rsconnect-python
