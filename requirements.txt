@@ -1,0 +1,5 @@
+shiny>=1.0
+q2dash
+posit-sdk
+databricks-sdk
+rsconnect-python

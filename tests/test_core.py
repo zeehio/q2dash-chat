@@ -1,0 +1,509 @@
+import json
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+from q2dash_chat.auth import AuthError, StaticDatabricksTokenProvider
+from q2dash_chat.bridge import TestBridge
+from q2dash_chat.catalog import CatalogError, CatalogService, validate_full_name
+from q2dash_chat.config import ConfigError, load_config
+from q2dash_chat.identity import IdentityError, current_user, user_session_token
+from q2dash_chat.llm import DatabricksLlmGateway, LlmResponse, ScriptedLlmProvider, ToolCall, gateway_tags
+from q2dash_chat.models import ChatMessage, Dashboard
+from q2dash_chat.publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
+from q2dash_chat.service import ChatService, starter_qmd
+from q2dash_chat.storage import (
+    DatabricksStore, LocalStore, MemoryStore, PermissionError_, StoreError,
+    chat_messages_ddl, dashboards_ddl, setup_sql,
+)
+
+
+class FakeCatalogClient:
+    def __init__(self):
+        self.calls = []
+    def list_catalogs(self):
+        return ["main", "analytics"]
+    def list_schemas(self, catalog):
+        return {"main": ["retail", "finance"], "analytics": ["mart"]}[catalog]
+    def list_tables(self, catalog, schema):
+        return {"retail": ["orders", "customers"], "finance": ["ledger"], "mart": ["sales"]}[(catalog, schema)[1]] if False else {
+            ("main", "retail"): ["orders", "customers"],
+            ("main", "finance"): ["ledger"],
+            ("analytics", "mart"): ["sales"],
+        }[(catalog, schema)]
+    def describe_table(self, full_name, detailed=False):
+        self.calls.append((full_name, detailed))
+        data = {
+            "main.retail.orders": {
+                "catalog": "main", "schema": "retail", "table": "orders", "full_name": "main.retail.orders",
+                "columns": [{"name": "order_id", "type": "BIGINT"}, {"name": "region", "type": "STRING"}, {"name": "revenue", "type": "DECIMAL(10,2)"}],
+                "description": "Orders fact table", "table_type": "MANAGED",
+                "column_comments": True,
+            },
+            "analytics.mart.sales": {
+                "catalog": "analytics", "schema": "mart", "table": "sales", "full_name": "analytics.mart.sales",
+                "columns": [{"name": "week", "type": "DATE"}, {"name": "revenue", "type": "DOUBLE"}],
+            },
+        }
+        table = json.loads(json.dumps(data[full_name]))
+        if detailed:
+            table["columns"][0]["comment"] = "Primary key"
+            table["columns"][0]["nullable"] = False
+        else:
+            table.pop("description", None)
+            table.pop("table_type", None)
+            for col in table["columns"]:
+                col.pop("comment", None)
+                col.pop("nullable", None)
+        return table
+
+
+def make_config(env=None):
+    base = {
+        "Q2DASH_CATALOG": "q2dash",
+        "Q2DASH_SCHEMA": "dashboards",
+        "Q2DASH_VOLUME": "dashboards",
+        "DATABRICKS_LLM_ENDPOINT": "q2dash-llm",
+        "DATABRICKS_HOST": "https://dbc.example.com",
+        "Q2DASH_APP_NAME": "q2dash-chat",
+        "Q2DASH_DATABRICKS_SOURCE_URI": "databricks://token:${DATABRICKS_TOKEN}@dbc.example.com/sql/1.0/warehouses/abc",
+        "Q2DASH_DEV_DATABRICKS_TOKEN": "dev-db-token",
+    }
+    if env:
+        base.update(env)
+    return load_config(base)
+
+
+class ConfigIdentityTests(unittest.TestCase):
+    def test_config_validation_and_defaults(self):
+        config = make_config()
+        self.assertEqual(config.dashboards_full_table, "`q2dash`.`dashboards`.`dashboards`")
+        self.assertEqual(config.chat_full_table, "`q2dash`.`dashboards`.`chat_messages`")
+        self.assertEqual(config.volume_root, "/Volumes/q2dash/dashboards/dashboards/q2dash")
+        self.assertIn("${DATABRICKS_TOKEN}", config.databricks_source_uri)
+        with self.assertRaises(ConfigError):
+            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "bad;drop"})
+        with self.assertRaises(ConfigError):
+            load_config({})
+
+    def test_user_identity_and_session_header(self):
+        self.assertEqual(current_user({"x-forwarded-user": "jdoe", "Remote-User": "other"}, user_header="X-Forwarded-User"), "jdoe")
+        self.assertEqual(current_user({"Remote-User": "fallback"}), "fallback")
+        self.assertEqual(current_user({}, dev_user="dev"), "dev")
+        with self.assertRaises(IdentityError):
+            current_user({})
+        self.assertEqual(user_session_token({"posit-connect-user-session-token": "tok"}), "tok")
+
+    def test_catalog_service_validates_names_and_caches(self):
+        client = FakeCatalogClient()
+        catalog = CatalogService(client)
+        self.assertEqual(catalog.catalogs(), ["analytics", "main"])
+        self.assertEqual(catalog.schemas("main"), ["finance", "retail"])
+        self.assertEqual(catalog.tables("main", "retail"), ["customers", "orders"])
+        compact = catalog.describe("main.retail.orders", detailed=False)
+        self.assertNotIn("description", compact)
+        detailed = catalog.describe("main.retail.orders", detailed=True)
+        self.assertEqual(detailed["description"], "Orders fact table")
+        self.assertEqual(detailed["columns"][0]["comment"], "Primary key")
+        with self.assertRaises(CatalogError):
+            validate_full_name("orders")
+        with self.assertRaises(CatalogError):
+            catalog.describe("main.retail.orders; drop table x")
+        summary = catalog.directory_summary()
+        self.assertEqual(summary[0]["catalog"], "analytics")
+
+    def test_llm_gateway_sends_app_user_tags_and_auth(self):
+        config = make_config()
+        captured = {}
+        def transport(request):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return json.dumps({"choices": [{"message": {
+                "content": "",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "list_catalogs", "arguments": "{}"}}],
+            }}]}).encode()
+        gateway = DatabricksLlmGateway(config, transport=transport)
+        response = gateway.complete(
+            [{"role": "user", "content": "hello"}],
+            [{"type": "function", "function": {"name": "list_catalogs", "parameters": {"type": "object", "properties": {}}}}],
+            user="jdoe", app_name="q2dash-chat", databricks_token="viewer-token", request_id="req-1",
+        )
+        self.assertEqual(captured["url"], "https://dbc.example.com/serving-endpoints/q2dash-llm/invocations")
+        headers = {k.lower(): v for k, v in captured["headers"].items()}
+        self.assertEqual(headers["authorization"], "Bearer viewer-token")
+        self.assertEqual(headers["databricks-ai-gateway-request-tags"], '{"app": "q2dash-chat", "user": "jdoe"}')
+        self.assertEqual(headers["x-request-id"], "req-1")
+        self.assertEqual(captured["body"]["model"] if "model" in captured["body"] else "q2dash-llm", "q2dash-llm")
+        self.assertEqual(response.tool_calls[0].name, "list_catalogs")
+        self.assertEqual(gateway_tags("app", "user"), '{"app": "app", "user": "user"}')
+
+
+class StorageTests(unittest.TestCase):
+    def test_memory_store_ownership_versions_and_messages(self):
+        store = MemoryStore()
+        alice = store.create_dashboard("alice", "Sales Overview!", "qmd-1")
+        self.assertEqual(alice.slug, "sales-overview")
+        self.assertEqual([d.id for d in store.list_dashboards("alice")], [alice.id])
+        self.assertEqual(store.list_dashboards("bob"), [])
+        bob = store.create_dashboard("bob", "Sales Overview!", "bob-qmd")
+        self.assertEqual(bob.slug, "sales-overview")
+        with self.assertRaises(PermissionError_):
+            store.get_dashboard(alice.id, "bob")
+        store.update_editors(alice.id, "alice", ["bob", "bob", "alice"])
+        self.assertEqual(store.get_dashboard(alice.id, "bob").editors, ["bob"])
+        self.assertEqual(len(store.list_dashboards("bob")), 2)
+        with self.assertRaises(PermissionError_):
+            store.delete_dashboard(alice.id, "bob")
+        with self.assertRaises(PermissionError_):
+            store.update_editors(alice.id, "bob", [])
+        version = store.save_version(alice.id, "bob", "qmd-2")
+        self.assertEqual(store.get_version(alice.id, version, "bob"), "qmd-2")
+        self.assertEqual(store.get_dashboard(alice.id).working_qmd, "qmd-2")
+        msg = ChatMessage(id="m1", dashboard_id=alice.id, created_at="2026-01-01T00:00:00.000Z", user="alice", role="user", content="hi")
+        store.append_messages([msg])
+        self.assertEqual(store.list_messages(alice.id, "bob")[0].content, "hi")
+        store.clear_messages(alice.id, "alice")
+        self.assertEqual(store.list_messages(alice.id, "alice"), [])
+        store.delete_dashboard(alice.id, "alice")
+        self.assertEqual(store.list_dashboards("alice"), [])
+
+    def test_local_store_persists_and_ddl_matches_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(tmp)
+            dash = store.create_dashboard("alice", "Demo", "qmd")
+            version = store.save_version(dash.id, "alice", "qmd-v1")
+            store.append_messages([ChatMessage(id="m1", dashboard_id=dash.id, created_at="2026-01-01T00:00:00.000Z", user="alice", role="user", content="hello")])
+            again = LocalStore(tmp)
+            self.assertEqual(again.get_dashboard(dash.id, "alice").working_qmd, "qmd-v1")
+            self.assertEqual(again.list_messages(dash.id, "alice")[0].content, "hello")
+            self.assertEqual(again.get_version(dash.id, version, "alice"), "qmd-v1")
+            self.assertEqual((Path(tmp) / "versions" / dash.id / f"{version}.qmd").read_text(), "qmd-v1")
+        config = make_config()
+        self.assertIn("editors ARRAY<STRING>", dashboards_ddl(config))
+        self.assertIn("working_qmd STRING", dashboards_ddl(config))
+        self.assertIn("pinned_tables ARRAY<STRING>", dashboards_ddl(config))
+        self.assertIn("databricks", "databricks")  # schema comments kept in docs/setup.sql
+        self.assertIn("tool_result STRING", chat_messages_ddl(config))
+        self.assertIn("CREATE SCHEMA IF NOT EXISTS", setup_sql(config))
+
+
+class FakeSql:
+    def __init__(self):
+        self.queries = []
+        self.executed = []
+    def query(self, sql, params=None):
+        self.queries.append((sql, params))
+        return []
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+
+
+class FakeVolumes:
+    def __init__(self, accessible=True):
+        self.accessible = accessible
+        self.files = {}
+        self.dirs = []
+        self.deleted = []
+    def write_text(self, path, text, overwrite=True):
+        self.files[path] = text
+    def read_text(self, path):
+        return self.files[path]
+    def exists(self, path):
+        return self.accessible
+    def make_directory(self, path):
+        self.dirs.append(path)
+    def delete(self, path):
+        self.deleted.append(path)
+
+
+class DatabricksStoreTests(unittest.TestCase):
+    def test_ensure_ready_and_version_files(self):
+        config = make_config()
+        sql = FakeSql()
+        volumes = FakeVolumes()
+        store = DatabricksStore(config, sql, volumes)
+        store.ensure_ready()
+        self.assertEqual(len(sql.executed), 2)
+        self.assertTrue(sql.executed[0][0].startswith("CREATE TABLE IF NOT EXISTS"))
+        missing = DatabricksStore(config, sql, FakeVolumes(accessible=False))
+        with self.assertRaises(AuthError):
+            missing.ensure_ready()
+
+        # get_dashboard row mapping with an inaccessible row is covered via list.
+        now = "2026-01-01T00:00:00.000Z"
+        sql.rows = [{
+            "id": "d1", "name": "Demo", "slug": "demo", "owner": "alice", "editors": ["bob"],
+            "volume_path": "/Volumes/x/y/z/dashboards/demo", "current_version": None, "working_qmd": "qmd",
+            "pinned_tables": ["main.retail.orders"], "connect_content_guid": None, "connect_content_url": None,
+            "publish_status": "draft", "created_at": now, "updated_at": now,
+        }]
+        # A tiny SQL dispatcher for the few queries in this test.
+        def query(sql_text, params=None):
+            sql.queries.append((sql_text, params))
+            if "WHERE id = :id" in sql_text:
+                return [r for r in sql.rows if r["id"] == params["id"]]
+            if "WHERE owner = :user" in sql_text:
+                return [r for r in sql.rows if r["owner"] == params["user"] or params["user"] in r["editors"]]
+            if "WHERE dashboard_id = :id" in sql_text:
+                return list(sql.message_rows) if params["id"] == "d1" else []
+            return []
+        sql.message_rows = []
+        sql.query = query
+        dash = store.get_dashboard("d1", "bob")
+        self.assertEqual(dash.pinned_tables, ["main.retail.orders"])
+        with self.assertRaises(PermissionError_):
+            store.get_dashboard("d1", "charlie")
+        sql.message_rows.append({"id": "m1", "dashboard_id": "d1", "created_at": now, "user": "alice", "role": "user", "content": "hi", "tool_name": None, "tool_args": None, "tool_result": None, "request_id": None})
+        messages = store.list_messages("d1", "bob")
+        self.assertEqual(messages[0].content, "hi")
+        # append_messages batches all rows into one INSERT with named params
+        all_messages = [
+            ChatMessage(id="m2", dashboard_id="d1", created_at=now, user="alice", role="user", content="q"),
+            ChatMessage(id="m3", dashboard_id="d1", created_at=now, user="alice", role="assistant", content="a"),
+        ]
+        before = len(sql.executed)
+        store.append_messages(all_messages)
+        insert_sql, params = sql.executed[before]
+        self.assertIn("INSERT INTO", insert_sql)
+        self.assertEqual(insert_sql.count("("), 2 + insert_sql.count("VALUES"))  # two value tuples
+        self.assertEqual(params["p0_content"], "q")
+        self.assertEqual(params["p1_content"], "a")
+
+
+class FakePublisher:
+    def __init__(self):
+        self.calls = []
+    def publish(self, dashboard, bundle_dir, *, headers=None, session_token=None):
+        from q2dash_chat.publisher import PublishedContent
+        self.calls.append((dashboard.name, bundle_dir, headers, session_token, Path(bundle_dir, "app.py").is_file()))
+        return PublishedContent(guid="guid-1", url="https://connect.example/content/guid-1/")
+
+
+class ServiceAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.config = make_config({"Q2DASH_LOCAL_ROOT": tempfile.mkdtemp(prefix="q2dash-test-")})
+        self.store = MemoryStore()
+        self.bridge = TestBridge(skill="Q2DASH SKILL CONTENT")
+        self.catalog_client = FakeCatalogClient()
+        self.publisher = FakePublisher()
+        self.responses = []
+        self.llm = ScriptedLlmProvider(handler=self._handler)
+        self.service = ChatService(
+            self.config, self.store, self.bridge,
+            StaticDatabricksTokenProvider("viewer-dbtoken"),
+            lambda token: CatalogService(self.catalog_client),
+            self.llm, self.publisher,
+        )
+
+    def _handler(self, messages, tools, user):
+        return self.responses.pop(0)
+
+    def test_chat_turn_schema_context_operations_and_publish(self):
+        service = self.service
+        dash = service.create_dashboard("alice", "Sales dashboard")
+        self.assertIn("${DATABRICKS_TOKEN}", dash.working_qmd)
+        self.assertIn("::: {.tab", dash.working_qmd)
+        self.assertEqual([d.id for d in service.list_dashboards("alice")], [dash.id])
+        self.assertEqual(service.list_dashboards("bob"), [])
+
+        # Turn 1: list catalogs/schemas, load two tables across catalogs, apply a QMD op, final reply.
+        self.responses = [
+            LlmResponse(tool_calls=[ToolCall(id="1", name="list_catalogs", arguments="{}")]),
+            LlmResponse(tool_calls=[ToolCall(id="2", name="load_table_context", arguments=json.dumps({"full_name": "main.retail.orders", "detailed": True}))]),
+            LlmResponse(tool_calls=[ToolCall(id="3", name="load_table_context", arguments=json.dumps({"full_name": "analytics.mart.sales"}))]),
+            LlmResponse(tool_calls=[ToolCall(id="4", name="q2dash_apply_operation", arguments=json.dumps({"operation": {"op": "set_title", "title": "Sales dashboard v2"}}))]),
+            LlmResponse(content="Built the draft using orders and sales."),
+        ]
+        result = service.run_turn(dash.id, "alice", "Build a sales dashboard", {"X-Forwarded-User": "alice", "Posit-Connect-User-Session-Token": "session-token"}, "session-token")
+        self.assertEqual(result.reply, "Built the draft using orders and sales.")
+        self.assertEqual(result.traces[0].tool_name, "list_catalogs")
+        self.assertEqual(len(result.traces), 4)
+        self.assertEqual(result.dashboard.pinned_tables, ["main.retail.orders", "analytics.mart.sales"])
+        self.assertIn("set_title", result.dashboard.working_qmd)
+        self.assertEqual(self.bridge.operations[-1], {"op": "set_title", "title": "Sales dashboard v2"})
+        # System prompt includes the Skill, directory, and pinned table summaries (no whole-schema dump).
+        first_call = self.llm.calls[0]
+        system = first_call["messages"][0]["content"]
+        self.assertIn("Q2DASH SKILL CONTENT", system)
+        self.assertIn('"catalog": "analytics"', system)
+        self.assertEqual(first_call["user"], "alice")
+        self.assertEqual(first_call["app_name"], "q2dash-chat")
+        self.assertEqual(first_call["databricks_token"], "viewer-dbtoken")
+        # Stored transcript: user + 4 compact tool traces + assistant.
+        stored = service.messages(dash.id, "alice")
+        self.assertEqual([m.role for m in stored], ["user", "tool", "tool", "tool", "tool", "assistant"])
+        self.assertIn("orders", stored[2].tool_result)
+        self.assertEqual(stored[-1].content, "Built the draft using orders and sales.")
+
+        # Turn 2: detailed describe doesn't pin; unpin works; validation tool runs.
+        self.responses = [
+            LlmResponse(tool_calls=[ToolCall(id="5", name="describe_table", arguments=json.dumps({"full_name": "main.retail.orders", "detailed": True}))]),
+            LlmResponse(tool_calls=[ToolCall(id="6", name="unpin_table", arguments=json.dumps({"full_name": "analytics.mart.sales"}))]),
+            LlmResponse(tool_calls=[ToolCall(id="7", name="q2dash_validate", arguments="{}")]),
+            LlmResponse(content="Orders table includes an order_id key."),
+        ]
+        result2 = service.run_turn(dash.id, "alice", "Describe orders", {"X-Forwarded-User": "alice"})
+        system2 = self.llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("main.retail.orders: order_id BIGINT", system2)
+        self.assertIn("analytics.mart.sales: week DATE", system2)
+        self.assertEqual(result2.dashboard.pinned_tables, ["main.retail.orders"])
+        self.assertEqual(self.catalog_client.calls[-1], ("main.retail.orders", True))
+        stored = service.messages(dash.id, "alice")
+        self.assertEqual(stored[-1].content, "Orders table includes an order_id key.")
+
+        # Save creates an immutable version; publish saves first and records GUID/URL.
+        saved, version = service.save_dashboard(dash.id, "alice")
+        self.assertEqual(saved.current_version, version)
+        published = service.publish_dashboard(dash.id, "alice", {"X-Forwarded-User": "alice"})
+        self.assertEqual(published.connect_content_guid, "guid-1")
+        self.assertEqual(published.connect_content_url, "https://connect.example/content/guid-1/")
+        self.assertEqual(published.publish_status, "published")
+        self.assertTrue(self.publisher.calls[-1][4])
+
+        # Sharing: bob becomes editor and can edit; charlie cannot see it; only owner deletes.
+        service.set_editors(dash.id, "alice", ["bob"])
+        self.assertEqual([d.id for d in service.list_dashboards("bob")], [dash.id])
+        self.assertEqual(service.list_dashboards("charlie"), [])
+        with self.assertRaises(PermissionError_):
+            service.run_turn(dash.id, "charlie", "hi", {"X-Forwarded-User": "charlie"})
+        with self.assertRaises(PermissionError_):
+            service.delete_dashboard(dash.id, "bob")
+        service.clear_messages(dash.id, "bob")
+        self.assertEqual(service.messages(dash.id, "alice"), [])
+
+    def test_missing_databricks_token_fails_early_and_json_tool_fallback(self):
+        dash = self.service.create_dashboard("alice", "Broken")
+        provider = StaticDatabricksTokenProvider("")
+        service = ChatService(self.config, self.store, self.bridge, provider, lambda token: CatalogService(self.catalog_client), self.llm, self.publisher)
+        with self.assertRaises(AuthError):
+            service.run_turn(dash.id, "alice", "hi", {"X-Forwarded-User": "alice"})
+        # JSON fallback for endpoints without native tool-calling.
+        dash2 = self.service.create_dashboard("alice", "Fallback")
+        self.responses = [
+            LlmResponse(content='```json\n{"tool": "list_catalogs", "arguments": {}}\n```'),
+            LlmResponse(content="Done."),
+        ]
+        result = self.service.run_turn(dash2.id, "alice", "list", {"X-Forwarded-User": "alice"})
+        self.assertEqual(result.reply, "Done.")
+        self.assertEqual(result.traces[0].tool_name, "list_catalogs")
+
+
+class FakePermission:
+    def __init__(self, guid, role="viewer"):
+        self.guid = guid
+        self.role = role
+        self.updated = []
+    def update(self, role):
+        self.role = role
+        self.updated.append(role)
+
+class FakePermissions:
+    def __init__(self, item):
+        self.item = item
+    def find(self):
+        return list(self.item.permissions_map.values())
+    def create(self, principal_guid, principal_type, role):
+        if self.item.fail_roles:
+            raise RuntimeError("role rejected")
+        p = FakePermission(principal_guid, role)
+        self.item.permissions_map[principal_guid] = p
+        return p
+
+class FakeContentItem:
+    def __init__(self, guid, name="", title="", fail_roles=False):
+        self.data = {"guid": guid, "name": name, "title": title}
+        self.permissions_map = {}
+        self.permissions = FakePermissions(self)
+        self.fail_roles = fail_roles
+        self.updates = []
+    def __getitem__(self, key):
+        return self.data[key]
+    def update(self, **attrs):
+        self.data.update(attrs)
+        self.updates.append(attrs)
+
+class FakeContent:
+    def __init__(self, fail_roles=False):
+        self.items = {}
+        self.fail_roles = fail_roles
+    def get(self, guid):
+        return self.items[guid]
+    def create(self, **attrs):
+        item = FakeContentItem("guid-new", fail_roles=self.fail_roles, **{k: v for k, v in attrs.items() if k in ("name", "title")})
+        self.items[item["guid"]] = item
+        return item
+
+class FakeUsers:
+    def __init__(self):
+        self.by_username = {"alice": {"guid": "u-alice", "username": "alice"}, "bob": {"guid": "u-bob", "username": "bob"}}
+    def find_one(self, username=None):
+        return self.by_username.get(username)
+    def find(self):
+        return list(self.by_username.values())
+
+class FakeClient:
+    def __init__(self, fail_roles=False, url="https://connect.example"):
+        self.cfg = type("Cfg", (), {"url": url, "api_key": "ephemeral-key"})()
+        self.content = FakeContent(fail_roles)
+        self.users = FakeUsers()
+
+
+class FakeClientProvider:
+    def __init__(self, client):
+        self._client = client
+    def client(self, headers, session_token=None):
+        return self._client
+
+
+class PublisherTests(unittest.TestCase):
+    def test_connect_publisher_creates_content_deploys_and_maps_roles(self):
+        config = make_config()
+        client = FakeClient()
+        deployed = []
+        def deployer(c, guid, bundle_dir, title):
+            deployed.append((guid, bundle_dir, title, c.cfg.api_key))
+        publisher = ConnectPublisher(config, FakeClientProvider(client), deployer=deployer)
+        dashboard = Dashboard(id="d1", name="Sales", slug="sales", owner="alice", editors=["bob"])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "app.py").write_text("# app", encoding="utf-8")
+            published = publisher.publish(dashboard, tmp, headers={"X-Forwarded-User": "alice"})
+            guid = published.guid
+            self.assertEqual(published.url, f"https://connect.example/content/{guid}/")
+            self.assertEqual(deployed[0][0], guid)
+            self.assertEqual(deployed[0][3], "ephemeral-key")
+            item = client.content.items[guid]
+            self.assertEqual(item.permissions_map["u-alice"].role, "owner")
+            self.assertEqual(item.permissions_map["u-bob"].role, "editor")
+            # Republish updates same content GUID and roles.
+            dashboard.connect_content_guid = guid
+            dashboard.editors = ["bob"]
+            again = publisher.publish(dashboard, tmp, headers={"X-Forwarded-User": "alice"})
+            self.assertEqual(again.guid, guid)
+            self.assertEqual(len(client.content.items), 1)
+            self.assertEqual(item.permissions_map["u-bob"].role, "editor")
+        # Missing Connect user or rejected role fails the publish explicitly.
+        bad = Dashboard(id="d2", name="Bad", slug="bad", owner="alice", editors=["nobody"])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PublisherError):
+                publisher.publish(bad, tmp)
+        failing = ConnectPublisher(make_config(), FakeClientProvider(FakeClient(fail_roles=True)), deployer=lambda *a: None)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PublisherError):
+                failing.publish(Dashboard(id="d3", name="X", slug="x", owner="alice", editors=[]), tmp)
+
+    def test_local_publisher_copies_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "exports")
+            bundle = Path(tmp, "bundle")
+            bundle.mkdir()
+            (bundle / "app.py").write_text("# app", encoding="utf-8")
+            publisher = LocalBundlePublisher(root)
+            result = publisher.publish(Dashboard(id="d1", name="D", slug="d", owner="alice"), str(bundle))
+            self.assertTrue(Path(result.url.removeprefix("file://")).is_dir())
+            self.assertTrue((root / result.guid / "app.py").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

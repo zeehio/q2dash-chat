@@ -1,0 +1,373 @@
+"""Shiny for Python chat interface for q2dash-chat."""
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from shiny import App, reactive, render, ui
+
+from .auth import AuthError, ConnectDatabricksTokenProvider, StaticDatabricksTokenProvider, VisitorConnectClientProvider
+from .bridge import NativeQ2DashBridge, Q2DashBridgeError
+from .catalog import CatalogService
+from .config import Config, ConfigError, load_config
+from .databricks import SdkCatalogClient, SdkSqlClient, SdkVolumeClient
+from .identity import IdentityError, current_user
+from .llm import DatabricksLlmGateway
+from .publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
+from .service import ChatService
+from .storage import DatabricksStore, LocalStore, StoreError
+
+PREVIEW_CSS = """
+body{margin:0;padding:14px;font-family:system-ui,sans-serif;background:#f4f6f8;color:#1f2933}
+.card{background:#fff;border:1px solid #dde2e7;border-radius:10px;padding:14px;margin-bottom:12px;overflow:auto}
+.kpi-value{font-size:2rem;font-weight:700}.kpi-label{font-size:.8rem;color:#5b6773;text-transform:uppercase}
+table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #dde2e7;padding:5px 8px;text-align:left}
+svg{max-width:100%;height:auto}
+"""
+
+APP_CSS = """
+body{font-family:system-ui,-apple-system,sans-serif;background:#f3f6f9;color:#17212b;margin:0}
+.q2dash-top{background:#0f2740;color:#eef6fc;padding:12px 18px;font-weight:700;font-size:18px;margin:-15px -15px 15px}
+.q2dash-top small{font-weight:400;color:#9ec2dd;margin-left:8px}
+.q2dash-chat{max-height:46vh;overflow:auto;background:#fff;border:1px solid #dbe2ea;border-radius:10px;padding:12px;margin-bottom:10px}
+.msg{padding:8px 11px;border-radius:9px;margin:6px 0;white-space:pre-wrap;line-height:1.45}
+.msg.user{background:#e6f2fa;margin-left:14%}.msg.assistant{background:#f4f6f8;margin-right:8%}
+.msg.tool{font:12px ui-monospace,monospace;color:#5c6b7a;border-left:3px solid #b9d3e6;padding:4px 8px}
+.q2dash-error{background:#fef3f2;border:1px solid #f1c2bd;color:#7a1d14;padding:9px 11px;border-radius:8px;margin:8px 0;white-space:pre-wrap}
+.q2dash-preview{width:100%;height:52vh;border:1px solid #dbe2ea;border-radius:10px;background:#fff}
+.sidebar{font-size:13px}
+"""
+
+
+def _headers(session: Any) -> dict[str, str]:
+    try:
+        conn = session.http_conn
+        headers = getattr(conn, "headers", None) or {}
+        return {str(k): str(v) for k, v in dict(headers).items()}
+    except Exception:
+        return {}
+
+
+def default_service_factory(config: Config, headers: dict[str, str]) -> ChatService:
+    """Build viewer-scoped services; raises AuthError/ConfigError early."""
+    token_provider = ConnectDatabricksTokenProvider(config)
+    token = token_provider.token(headers)
+    if config.local_root:
+        store = LocalStore(config.local_root)
+        publisher = LocalBundlePublisher(Path(config.local_root) / "exports")
+    else:
+        sql = SdkSqlClient(config, token)
+        volumes = SdkVolumeClient(config, token)
+        store = DatabricksStore(config, sql, volumes)
+        store.ensure_ready()
+        publisher = ConnectPublisher(config, VisitorConnectClientProvider(config))
+    bridge = NativeQ2DashBridge()
+    llm = DatabricksLlmGateway(config)
+    return ChatService(
+        config,
+        store,
+        bridge,
+        StaticDatabricksTokenProvider(token),
+        lambda viewer_token: CatalogService(SdkCatalogClient(config, viewer_token)),
+        llm,
+        publisher,
+    )
+
+
+def _chat_html(messages: list[Any]) -> str:
+    if not messages:
+        return '<div class="msg assistant">Start by describing the dashboard you want, or ask me to inspect a table.</div>'
+    parts = []
+    for message in messages:
+        if message.role == "tool":
+            text = f"{message.tool_name or 'tool'}: {message.tool_result or ''}"
+            parts.append(f'<div class="msg tool">{html.escape(text)}</div>')
+        else:
+            role = "user" if message.role == "user" else "assistant"
+            who = message.user if role == "user" else "assistant"
+            parts.append(f'<div class="msg {role}"><strong>{html.escape(who)}:</strong> {html.escape(message.content)}</div>')
+    return "".join(parts)
+
+
+def create_app(
+    config: Config | None = None,
+    service_factory: Callable[[Config, dict[str, str]], ChatService] | None = None,
+) -> App:
+    try:
+        cfg = config or load_config()
+    except ConfigError as exc:
+        # Let the app start and explain configuration issues in the UI.
+        cfg = None
+        config_error = str(exc)
+    else:
+        config_error = ""
+    factory = service_factory or default_service_factory
+
+    def sidebar():
+        return ui.sidebar(
+            ui.input_select("dashboard", "Dashboard", choices={}),
+            ui.input_text("new_name", None, placeholder="New dashboard name"),
+            ui.layout_columns(
+                ui.input_action_button("create", "Create", class_="btn-primary"),
+                ui.input_action_button("save", "Save"),
+                ui.input_action_button("publish", "Publish"),
+                col_widths=[4, 4, 4],
+            ),
+            ui.hr(),
+            ui.input_text("editor", None, placeholder="Connect username to add/remove"),
+            ui.layout_columns(
+                ui.input_action_button("add_editor", "Add editor"),
+                ui.input_action_button("remove_editor", "Remove editor"),
+                col_widths=[6, 6],
+            ),
+            ui.input_action_button("clear_chat", "Clear conversation"),
+            ui.input_action_button("delete_dashboard", "Delete dashboard", class_="btn-danger"),
+            ui.output_ui("dashboard_info"),
+            ui.output_ui("status"),
+            width=320,
+        )
+
+    ui_page = ui.page_sidebar(
+        sidebar(),
+        ui.tags.head(ui.tags.style(APP_CSS)),
+        ui.div("q2dash chat", ui.tags.small("Databricks · Posit Connect"), class_="q2dash-top"),
+        ui.output_ui("error_banner"),
+        ui.div(id="chat-box", class_="q2dash-chat", **{"aria-live": "polite"}),
+        ui.output_ui("chat"),
+        ui.input_text_area("message", None, placeholder="Ask q2dash to inspect tables or build/edit the dashboard…", rows=3, width="100%"),
+        ui.input_action_button("send", "Send", class_="btn-primary"),
+        ui.tags.hr(),
+        ui.h5("Preview"),
+        ui.output_ui("preview"),
+    )
+
+    def server(input, output, session):
+        state = reactive.value({"dashboards": [], "current": None, "messages": [], "error": config_error, "status": ""})
+        service_cache: dict[str, Any] = {}
+
+        def get_service() -> ChatService:
+            if cfg is None:
+                raise ConfigError(config_error or "configuration is missing")
+            headers = _headers(session)
+            key = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token") or "__local__"
+            if key not in service_cache:
+                service_cache[key] = factory(cfg, headers)
+            return service_cache[key]
+
+        def current_user_name() -> str:
+            if cfg is None:
+                raise ConfigError(config_error or "configuration is missing")
+            return current_user(_headers(session), user_header=cfg.user_header, dev_user=cfg.dev_user)
+
+        def fail(exc: Exception):
+            kind = "Permission" if "permission" in str(exc).lower() or "cannot access" in str(exc).lower() else "Error"
+            state.set({**state.get(), "error": f"{kind}: {exc}"})
+
+        def refresh_dashboards(select_id: str | None = None):
+            try:
+                service = get_service()
+                user = current_user_name()
+                dashboards = service.list_dashboards(user)
+                options = {d.id: d.name for d in dashboards}
+                ui.update_select("dashboard", choices=options, selected=select_id or (dashboards[0].id if dashboards else None))
+                selected = select_id or (dashboards[0].id if dashboards else None)
+                messages = service.messages(selected, user) if selected else []
+                current = service.get_dashboard(selected, user) if selected else None
+                state.set({**state.get(), "dashboards": dashboards, "current": current, "messages": messages, "error": "", "status": ""})
+            except (AuthError, IdentityError, ConfigError, StoreError, Q2DashBridgeError, Exception) as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.create)
+        def _create():
+            try:
+                service = get_service()
+                user = current_user_name()
+                name = (input.new_name() or "").strip()
+                if not name:
+                    raise ValueError("enter a dashboard name first")
+                dash = service.create_dashboard(user, name)
+                state.set({**state.get(), "current": dash, "messages": [], "error": "", "status": f"Created {name}"})
+                refresh_dashboards(dash.id)
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.dashboard)
+        def _selected():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash_id = input.dashboard()
+                if not dash_id:
+                    return
+                current = service.get_dashboard(dash_id, user)
+                state.set({**state.get(), "current": current, "messages": service.messages(dash_id, user), "error": "", "status": ""})
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.send)
+        def _send():
+            text = (input.message() or "").strip()
+            if not text:
+                return
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    raise ValueError("create or select a dashboard first")
+                headers = _headers(session)
+                token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
+                result = service.run_turn(dash.id, user, text, headers, token)
+                state.set({**state.get(), "current": result.dashboard, "messages": service.messages(dash.id, user), "error": "", "status": "Draft updated"})
+                ui.update_text_area("message", value="")
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.save)
+        def _save():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    raise ValueError("no dashboard selected")
+                saved, version = service.save_dashboard(dash.id, user)
+                state.set({**state.get(), "current": saved, "error": "", "status": f"Saved version {version}"})
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.publish)
+        def _publish():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    raise ValueError("no dashboard selected")
+                headers = _headers(session)
+                token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
+                published = service.publish_dashboard(dash.id, user, headers, token)
+                state.set({**state.get(), "current": published, "error": "", "status": f"Published: {published.connect_content_url}"})
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.add_editor, input.remove_editor)
+        def _editors():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    raise ValueError("no dashboard selected")
+                editor = (input.editor() or "").strip()
+                if not editor:
+                    raise ValueError("enter a Connect username")
+                editors = list(dash.editors)
+                if input.add_editor():
+                    if editor not in editors:
+                        editors.append(editor)
+                else:
+                    editors = [e for e in editors if e != editor]
+                updated = service.set_editors(dash.id, user, editors)
+                state.set({**state.get(), "current": updated, "error": "", "status": f"Editors: {', '.join(updated.editors) or 'none'}"})
+                refresh_dashboards(dash.id)
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.clear_chat)
+        def _clear_chat():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    return
+                service.clear_messages(dash.id, user)
+                state.set({**state.get(), "messages": [], "error": "", "status": "Conversation cleared"})
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.delete_dashboard)
+        def _delete():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    return
+                service.delete_dashboard(dash.id, user)
+                state.set({**state.get(), "current": None, "messages": [], "error": "", "status": "Dashboard deleted"})
+                refresh_dashboards()
+            except Exception as exc:
+                fail(exc)
+
+        # Initial load once per session.
+        try:
+            refresh_dashboards()
+        except Exception:
+            pass
+
+        @output
+        @render.ui
+        def error_banner():
+            error = state.get()["error"]
+            if not error:
+                return None
+            return ui.div(error, class_="q2dash-error")
+
+        @output
+        @render.ui
+        def status():
+            status = state.get()["status"]
+            return ui.p(status) if status else None
+
+        @output
+        @render.ui
+        def dashboard_info():
+            dash = state.get()["current"]
+            if dash is None:
+                return ui.p("No dashboard selected.", style="color:#5c6b7a")
+            editors = ", ".join(dash.editors) or "none"
+            return ui.div(
+                ui.tags.strong(dash.name),
+                ui.tags.br(),
+                ui.tags.small(f"Owner: {dash.owner} · Editors: {editors} · Version: {dash.current_version or 'unsaved'}"),
+                ui.tags.br(),
+                ui.tags.small(dash.publish_status if dash.publish_status else "draft"),
+            )
+
+        @output
+        @render.ui
+        def chat():
+            # Render raw HTML via ui.HTML to preserve chat bubbles and traces.
+            return ui.HTML(_chat_html(state.get()["messages"]))
+
+        @output
+        @render.ui
+        def preview():
+            dash = state.get()["current"]
+            if dash is None:
+                return ui.p("No dashboard to preview.", style="color:#5c6b7a")
+            try:
+                service = get_service()
+                token = service.token_provider.token(_headers(session))
+                built = service.bridge.render_fragment(dash.working_qmd, service.work_base(), {"DATABRICKS_TOKEN": token})
+                if not built.get("ok"):
+                    msg = built.get("error", "preview unavailable")
+                    return ui.div(ui.tags.small(msg), class_="q2dash-error")
+                document = f'<!DOCTYPE html><html><head><meta charset="utf-8"><style>{PREVIEW_CSS}</style></head><body>{built.get("html", "")}</body></html>'
+                return ui.HTML(f'<iframe class="q2dash-preview" sandbox="allow-same-origin" srcdoc="{html.escape(document, quote=True)}"></iframe>')
+            except Exception as exc:
+                return ui.div(ui.tags.small(str(exc)), class_="q2dash-error")
+
+    return App(ui_page, server)

@@ -1,0 +1,119 @@
+"""Adapter around the q2dash PyPI wheel."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Protocol
+
+
+class Q2DashBridgeError(RuntimeError):
+    pass
+
+
+class Q2DashBridge(Protocol):
+    def inspect(self, source: str, base_dir: str) -> dict[str, Any]: ...
+    def apply_operation(self, source: str, base_dir: str, op: dict[str, Any]) -> dict[str, Any]: ...
+    def skill_text(self) -> str: ...
+    def bundle_python(self, source: str, base_dir: str, app_dir: str, init_sql: str | None = None, requirements: str | None = None) -> dict[str, Any]: ...
+    def validate_live(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
+    def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
+
+
+class NativeQ2DashBridge:
+    """Uses the installed `q2dash` wheel (PyO3 extension)."""
+
+    def __init__(self) -> None:
+        try:
+            from q2dash import dash_python as native  # type: ignore
+        except ImportError as exc:  # pragma: no cover - depends on installed wheel
+            raise Q2DashBridgeError(
+                "the q2dash wheel is not installed; install q2dash or inject a test bridge"
+            ) from exc
+        self.native = native
+
+    def inspect(self, source: str, base_dir: str) -> dict[str, Any]:
+        return json.loads(self.native.qmd_inspect(source, base_dir))
+
+    def apply_operation(self, source: str, base_dir: str, op: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(self.native.qmd_apply_operation(source, base_dir, json.dumps(op)))
+
+    def skill_text(self) -> str:
+        return str(self.native.skill_text())
+
+    def bundle_python(self, source: str, base_dir: str, app_dir: str, init_sql: str | None = None, requirements: str | None = None) -> dict[str, Any]:
+        return json.loads(self.native.shiny_bundle_python(source, base_dir, app_dir, init_sql, requirements))
+
+    def _with_session(self, source: str, base_dir: str, credentials: dict[str, str], use_render: bool) -> dict[str, Any]:
+        inspected = self.inspect(source, base_dir)
+        if not inspected.get("parse_ok"):
+            return {"ok": False, "error": inspected.get("parse_error", "invalid dashboard"), "parse_ok": False, "diagnostics": inspected.get("diagnostics", [])}
+        raw_dashboard = inspected.get("raw_dashboard")
+        created = json.loads(self.native.dash_create(json.dumps(raw_dashboard), "", json.dumps(credentials)))
+        if not created.get("ok"):
+            return {"ok": False, "error": created.get("error", "dashboard validation failed"), "parse_ok": True, "diagnostics": inspected.get("diagnostics", [])}
+        handle = created["handle"]
+        try:
+            if use_render:
+                rendered = json.loads(self.native.dash_render(handle))
+            else:
+                rendered = {"ok": True}
+        finally:
+            self.native.dash_destroy(handle)
+        rendered["parse_ok"] = True
+        rendered.setdefault("diagnostics", inspected.get("diagnostics", []))
+        return rendered
+
+    def validate_live(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        return self._with_session(source, base_dir, credentials, use_render=False)
+
+    def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        return self._with_session(source, base_dir, credentials, use_render=True)
+
+
+class TestBridge:
+    """Small deterministic bridge for tests and offline development."""
+
+    def __init__(self, skill: str = "q2dash skill", inspect_result: dict[str, Any] | None = None) -> None:
+        self.skill = skill
+        self.inspect_result = inspect_result
+        self.operations: list[dict[str, Any]] = []
+
+    def inspect(self, source: str, base_dir: str) -> dict[str, Any]:
+        if self.inspect_result is not None:
+            return dict(self.inspect_result)
+        return {
+            "ok": True,
+            "parse_ok": True,
+            "valid": True,
+            "dashboard": {"title": "Test", "tabs": [], "items": []},
+            "raw_dashboard": {"title": "Test", "layout": []},
+            "diagnostics": [],
+            "lsp_diagnostics": [],
+        }
+
+    def apply_operation(self, source: str, base_dir: str, op: dict[str, Any]) -> dict[str, Any]:
+        self.operations.append(op)
+        return {"ok": True, "text": source + f"\n<!-- {op.get('op')} -->\n"}
+
+    def skill_text(self) -> str:
+        return self.skill
+
+    def bundle_python(self, source: str, base_dir: str, app_dir: str, init_sql: str | None = None, requirements: str | None = None) -> dict[str, Any]:
+        path = Path(app_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "app.py").write_text("# test bundle\n", encoding="utf-8")
+        (path / "dashboard.json").write_text("{}", encoding="utf-8")
+        (path / "requirements.txt").write_text(requirements or "shiny\nq2dash\n", encoding="utf-8")
+        return {"ok": True, "app_dir": str(path), "entrypoint": str(path / "app.py")}
+
+    def validate_live(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        return {"ok": True, "parse_ok": True, "diagnostics": []}
+
+    def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        return {"ok": True, "html": "<div class='card'>preview</div>", "diagnostics": []}
+
+
+def local_work_dir(prefix: str = "q2dash-chat-") -> str:
+    return tempfile.mkdtemp(prefix=prefix, dir=os.environ.get("TMPDIR") or None)
