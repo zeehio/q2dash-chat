@@ -75,7 +75,9 @@ endpoint.
 `requirements.txt` installs `shiny`, the `q2dash` wheel, `posit-sdk`,
 `databricks-sdk` and `rsconnect-python`. The `q2dash` wheel must be built for
 Connect's Linux x86_64 Python environment (the upstream q2dash repository
-provides the maturin packaging and wheel CI workflow).
+provides the maturin packaging and wheel CI workflow) and must include the
+standalone exporter (`q2dash.export_dashboard` with credentials/tables/max_rows)
+used by the interactive preview.
 
 Deploy the app folder with a deployment tool that respects `manifest.json`
 (`posit connect deploy manifest ...` or `rsconnect::deployApp(...,

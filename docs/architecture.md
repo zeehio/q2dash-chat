@@ -25,6 +25,13 @@
 6. After the turn the working QMD and pinned tables are updated on the
    dashboard row and user/assistant/compact-tool-trace rows are batch-inserted
    into `chat_messages`. No autosave versions are created.
+7. The preview pane calls `q2dash.export_dashboard` (the installed q2dash
+   wheel) with the viewer's `${DATABRICKS_TOKEN}`, the tables pinned/referenced
+   by the dashboard, and a 1000-row cap per table. The resulting self-contained
+   HTML (embedded runtime + bounded extracts) is rendered in a
+   `sandbox="allow-scripts"` iframe, so parameters, tabs and chart-click
+   cross-filtering work client-side. Exports are cached per dashboard content
+   hash + credential hash; the published Shiny app still queries live data.
 
 ## Persistence
 

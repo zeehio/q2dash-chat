@@ -12,7 +12,7 @@ from q2dash_chat.identity import IdentityError, current_user, user_session_token
 from q2dash_chat.llm import DatabricksLlmGateway, LlmResponse, ScriptedLlmProvider, ToolCall, gateway_tags
 from q2dash_chat.models import ChatMessage, Dashboard
 from q2dash_chat.publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
-from q2dash_chat.service import ChatService, starter_qmd
+from q2dash_chat.service import ChatService, PREVIEW_MAX_ROWS, referenced_tables, starter_qmd
 from q2dash_chat.storage import (
     DatabricksStore, LocalStore, MemoryStore, PermissionError_, StoreError,
     chat_messages_ddl, dashboards_ddl, setup_sql,
@@ -402,6 +402,64 @@ class ServiceAgentTests(unittest.TestCase):
         result = self.service.run_turn(dash2.id, "alice", "list", {"X-Forwarded-User": "alice"})
         self.assertEqual(result.reply, "Done.")
         self.assertEqual(result.traces[0].tool_name, "list_catalogs")
+
+    def test_preview_document_embeds_referenced_tables_and_is_bounded(self):
+        dash = self.service.create_dashboard("alice", "Preview")
+        # Starter draft has no models: export with no tables (embedded runtime only).
+        starter = self.service.preview_document(dash, "viewer-token")
+        self.assertTrue(starter["ok"])
+        self.assertEqual(self.bridge.export_calls[-1]["tables"], [])
+        self.assertEqual(self.bridge.export_calls[-1]["max_rows"], PREVIEW_MAX_ROWS)
+        self.assertEqual(self.bridge.export_calls[-1]["credentials"], {"DATABRICKS_TOKEN": "viewer-token"})
+
+        # SQL references + pinned tables are deduplicated and passed to the exporter.
+        dash.working_qmd = """---
+title: "Sales"
+---
+
+```{ggsql}
+SELECT * FROM main.retail.orders JOIN `main`.`retail`.`customers` USING (id)
+VISUALISE id AS x DRAW point
+```
+"""
+        dash.pinned_tables = ["main.retail.orders", "analytics.mart.sales"]
+        calls_before = len(self.bridge.export_calls)
+        built = self.service.preview_document(dash, "viewer-token", max_rows=250)
+        self.assertTrue(built["ok"])
+        self.assertEqual(len(self.bridge.export_calls), calls_before + 1)
+        call = self.bridge.export_calls[-1]
+        self.assertEqual(call["max_rows"], 250)
+        self.assertEqual(
+            call["tables"],
+            ["main.retail.orders", "analytics.mart.sales", "main.retail.customers"],
+        )
+
+        # Models using only unpinned/unqualified tables ask the assistant to pin context.
+        dash.pinned_tables = []
+        dash.working_qmd = """---
+title: "Unpinned"
+models:
+  sales:
+    sql: "SELECT * FROM orders"
+---
+"""
+        missing = self.service.preview_document(dash, "viewer-token")
+        self.assertFalse(missing["ok"])
+        self.assertIn("load the table context", missing["error"])
+
+    def test_referenced_tables_extracts_quoted_and_unquoted_names(self):
+        self.assertEqual(
+            referenced_tables(
+                "SELECT * FROM `cat`.`sch`.`tbl` JOIN cat.sch.other ON 1=1 -- cat.sch.comment",
+                ["pinned.cat.table"],
+            ),
+            [
+                "pinned.cat.table",
+                "cat.sch.tbl",
+                "cat.sch.other",
+                "cat.sch.comment",
+            ],
+        )
 
 
 class FakePermission:

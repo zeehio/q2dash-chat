@@ -1,6 +1,7 @@
 """Shiny for Python chat interface for q2dash-chat."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -18,14 +19,6 @@ from .llm import DatabricksLlmGateway
 from .publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
 from .service import ChatService
 from .storage import DatabricksStore, LocalStore, StoreError
-
-PREVIEW_CSS = """
-body{margin:0;padding:14px;font-family:system-ui,sans-serif;background:#f4f6f8;color:#1f2933}
-.card{background:#fff;border:1px solid #dde2e7;border-radius:10px;padding:14px;margin-bottom:12px;overflow:auto}
-.kpi-value{font-size:2rem;font-weight:700}.kpi-label{font-size:.8rem;color:#5b6773;text-transform:uppercase}
-table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #dde2e7;padding:5px 8px;text-align:left}
-svg{max-width:100%;height:auto}
-"""
 
 APP_CSS = """
 body{font-family:system-ui,-apple-system,sans-serif;background:#f3f6f9;color:#17212b;margin:0}
@@ -146,6 +139,7 @@ def create_app(
     def server(input, output, session):
         state = reactive.value({"dashboards": [], "current": None, "messages": [], "error": config_error, "status": ""})
         service_cache: dict[str, Any] = {}
+        preview_cache: dict[str, Any] = {"key": None, "html": None, "error": None}
 
         def get_service() -> ChatService:
             if cfg is None:
@@ -361,12 +355,25 @@ def create_app(
             try:
                 service = get_service()
                 token = service.token_provider.token(_headers(session))
-                built = service.bridge.render_fragment(dash.working_qmd, service.work_base(), {"DATABRICKS_TOKEN": token})
-                if not built.get("ok"):
-                    msg = built.get("error", "preview unavailable")
-                    return ui.div(ui.tags.small(msg), class_="q2dash-error")
-                document = f'<!DOCTYPE html><html><head><meta charset="utf-8"><style>{PREVIEW_CSS}</style></head><body>{built.get("html", "")}</body></html>'
-                return ui.HTML(f'<iframe class="q2dash-preview" sandbox="allow-same-origin" srcdoc="{html.escape(document, quote=True)}"></iframe>')
+                key = (
+                    dash.id,
+                    hashlib.sha256(dash.working_qmd.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(token.encode("utf-8")).hexdigest()[:16],
+                )
+                if preview_cache["key"] != key:
+                    built = service.preview_document(dash, token)
+                    if not built.get("ok"):
+                        msg = built.get("error") or built.get("text") or "preview unavailable"
+                        preview_cache.update(key=key, html=None, error=str(msg)[:2000])
+                    else:
+                        preview_cache.update(key=key, html=str(built.get("html", "")), error=None)
+                if preview_cache["error"]:
+                    return ui.div(ui.tags.small(preview_cache["error"]), class_="q2dash-error")
+                document = preview_cache["html"] or ""
+                return ui.HTML(
+                    f'<iframe class="q2dash-preview" title="Interactive dashboard preview" '
+                    f'sandbox="allow-scripts" srcdoc="{html.escape(document, quote=True)}"></iframe>'
+                )
             except Exception as exc:
                 return ui.div(ui.tags.small(str(exc)), class_="q2dash-error")
 

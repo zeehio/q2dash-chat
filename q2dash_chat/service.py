@@ -21,7 +21,44 @@ from .storage import PermissionError_, StoreError, WorkspaceStore
 
 TOOL_RESULT_LIMIT = 12000
 TRACE_PREVIEW_LIMIT = 1500
+PREVIEW_MAX_ROWS = 1000
 JSON_TOOL_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+QUALIFIED_TABLE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_`])"
+    r"(`[^`]+`|\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*"
+    r"(`[^`]+`|\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*"
+    r"(`[^`]+`|\"[^\"]+\"|[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?![A-Za-z0-9_`])"
+)
+
+
+def referenced_tables(source: str, pinned: list[str] | None = None) -> list[str]:
+    """Tables to embed in a bounded interactive preview.
+
+    Starts from the dashboard's pinned tables (full catalog.schema.table names
+    loaded through the catalog tools) and adds fully qualified table names
+    referenced in the QMD SQL. Unqualified names need to be pinned first.
+    """
+    seen: set[str] = set()
+    tables: list[str] = []
+
+    def add(name: str) -> None:
+        cleaned = ".".join(part.strip().strip('`"') for part in name.strip().split("."))
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            tables.append(cleaned)
+
+    for table in pinned or []:
+        add(str(table))
+    for line in (source or "").splitlines():
+        # Connection URIs carry hosts like dbc.example.com; never treat those
+        # (or other non-SQL metadata lines) as table references.
+        if "://" in line or re.match(r"\s*reader\s*:", line):
+            continue
+        for match in QUALIFIED_TABLE_RE.finditer(line):
+            add(".".join(match.group(i).strip('`"') for i in (1, 2, 3)))
+    return tables
 
 
 def starter_qmd(title: str, source_uri: str) -> str:
@@ -283,6 +320,33 @@ class ChatService:
             return self.store.set_publish(dashboard_id, user, published.guid, published.url, "published")
         except Exception:
             raise
+
+    def preview_document(
+        self,
+        dashboard: Dashboard,
+        databricks_token: str,
+        max_rows: int = PREVIEW_MAX_ROWS,
+    ) -> dict[str, Any]:
+        """Export a bounded self-contained interactive HTML preview.
+
+        The preview embeds only tables referenced by the dashboard (pinned or
+        fully qualified in SQL) and caps rows per table so a warehouse-backed
+        dashboard can be explored interactively without shipping full tables
+        to the browser. The published Shiny bundle still uses live credentials.
+        """
+        tables = referenced_tables(dashboard.working_qmd, dashboard.pinned_tables)
+        if not tables and ("{{models." in dashboard.working_qmd or "models:" in dashboard.working_qmd):
+            return {
+                "ok": False,
+                "error": "No referenced tables found for preview; ask the assistant to load the table context first.",
+            }
+        return self.bridge.export_html(
+            dashboard.working_qmd,
+            self.work_base(),
+            {"DATABRICKS_TOKEN": databricks_token},
+            tables=tables,
+            max_rows=max_rows,
+        )
 
     def _system_prompt(self, dashboard: Dashboard, catalog: CatalogService) -> str:
         directory: list[dict[str, Any]] = []

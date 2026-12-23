@@ -18,6 +18,11 @@ Databricks is the data source, LLM gateway, and durable workspace store.
 - Databricks Model Serving LLM calls carry
   `Databricks-Ai-Gateway-Request-Tags: {"app": "<Q2DASH_APP_NAME>", "user": "<viewer>"}`
   for gateway billing and audit. No local token/cost ledger is kept.
+- **Interactive preview** runs q2dash's standalone browser runtime inside the
+  preview iframe: only tables referenced by the dashboard (pinned or fully
+  qualified in SQL) are embedded, capped at 1000 rows per table, so filters,
+  parameters, tabs and chart-click cross-filtering work in the preview without
+  shipping full warehouse tables to the browser.
 - Explicit **Save** writes an immutable QMD version under the dashboard's
   Databricks volume folder and updates `current_version`; **Publish** saves
   first, builds a Connect-ready Shiny bundle that imports the `q2dash` wheel,

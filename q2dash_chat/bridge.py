@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Protocol
@@ -19,6 +20,7 @@ class Q2DashBridge(Protocol):
     def bundle_python(self, source: str, base_dir: str, app_dir: str, init_sql: str | None = None, requirements: str | None = None) -> dict[str, Any]: ...
     def validate_live(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
     def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
+    def export_html(self, source: str, base_dir: str, credentials: dict[str, str], tables: list[str] | None = None, max_rows: int | None = None) -> dict[str, Any]: ...
 
 
 class NativeQ2DashBridge:
@@ -71,6 +73,49 @@ class NativeQ2DashBridge:
     def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
         return self._with_session(source, base_dir, credentials, use_render=True)
 
+    def export_html(
+        self,
+        source: str,
+        base_dir: str,
+        credentials: dict[str, str],
+        tables: list[str] | None = None,
+        max_rows: int | None = None,
+    ) -> dict[str, Any]:
+        """Build one self-contained interactive HTML document for preview.
+
+        Writes the working QMD to a short-lived file so multi-file declarations
+        resolve relative to it, calls q2dash's standalone exporter with the
+        viewer's credentials and bounded/selected tables, then reads and removes
+        the generated HTML.
+        """
+        base = Path(base_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        qmd_fd, qmd_name = tempfile.mkstemp(prefix="q2dash-preview-", suffix=".qmd", dir=base)
+        os.close(qmd_fd)
+        qmd_path = Path(qmd_name)
+        out_dir = Path(tempfile.mkdtemp(prefix="q2dash-preview-", dir=base))
+        try:
+            qmd_path.write_text(source, encoding="utf-8")
+            output = out_dir / "preview.html"
+            result = json.loads(
+                self.native.export_dashboard(
+                    str(qmd_path),
+                    str(output),
+                    None,
+                    None,
+                    json.dumps(credentials),
+                    json.dumps(tables) if tables is not None else None,
+                    max_rows,
+                )
+            )
+            if result.get("ok") and output.is_file():
+                result["html"] = output.read_text(encoding="utf-8")
+            result.pop("output", None)
+            return result
+        finally:
+            qmd_path.unlink(missing_ok=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
 
 class TestBridge:
     """Small deterministic bridge for tests and offline development."""
@@ -79,6 +124,7 @@ class TestBridge:
         self.skill = skill
         self.inspect_result = inspect_result
         self.operations: list[dict[str, Any]] = []
+        self.export_calls: list[dict[str, Any]] = []
 
     def inspect(self, source: str, base_dir: str) -> dict[str, Any]:
         if self.inspect_result is not None:
@@ -113,6 +159,31 @@ class TestBridge:
 
     def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
         return {"ok": True, "html": "<div class='card'>preview</div>", "diagnostics": []}
+
+    def export_html(
+        self,
+        source: str,
+        base_dir: str,
+        credentials: dict[str, str],
+        tables: list[str] | None = None,
+        max_rows: int | None = None,
+    ) -> dict[str, Any]:
+        self.export_calls.append(
+            {
+                "source": source,
+                "base_dir": base_dir,
+                "credentials": dict(credentials),
+                "tables": tables,
+                "max_rows": max_rows,
+            }
+        )
+        return {
+            "ok": True,
+            "html": "<!DOCTYPE html><html><body><div id='preview'>interactive preview</div></body></html>",
+            "tables": [{"name": t, "rows": 0, "columns": 0} for t in (tables or [])],
+            "warnings": [],
+            "diagnostics": [],
+        }
 
 
 def local_work_dir(prefix: str = "q2dash-chat-") -> str:
