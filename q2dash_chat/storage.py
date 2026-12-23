@@ -72,15 +72,69 @@ def chat_messages_ddl(config: Config) -> str:
 ) USING DELTA"""
 
 
+def render_setup_sql(
+    catalog: str,
+    schema: str,
+    volume: str,
+    dashboards_table: str = "dashboards",
+    chat_messages_table: str = "chat_messages",
+) -> str:
+    """Render workspace DDL for the explicitly configured Unity Catalog names."""
+    import re
+
+    pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    for label, value in [
+        ("catalog", catalog), ("schema", schema), ("volume", volume),
+        ("dashboards table", dashboards_table), ("chat messages table", chat_messages_table),
+    ]:
+        if not pattern.match(value):
+            raise StoreError(f"{label} must be a valid SQL identifier, got {value!r}")
+    return f"""-- q2dash-chat workspace setup
+-- Catalog: {catalog}; Schema: {schema}; Volume: {volume}
+CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{schema}`;
+
+CREATE VOLUME IF NOT EXISTS `{catalog}`.`{schema}`.`{volume}`;
+
+CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{dashboards_table}` (
+  id STRING NOT NULL,
+  name STRING NOT NULL,
+  slug STRING NOT NULL,
+  owner STRING NOT NULL,
+  editors ARRAY<STRING> NOT NULL,
+  volume_path STRING NOT NULL,
+  current_version STRING,
+  working_qmd STRING NOT NULL,
+  pinned_tables ARRAY<STRING> NOT NULL,
+  connect_content_guid STRING,
+  connect_content_url STRING,
+  publish_status STRING NOT NULL,
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL
+) USING DELTA;
+
+CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{chat_messages_table}` (
+  id STRING NOT NULL,
+  dashboard_id STRING NOT NULL,
+  created_at TIMESTAMP NOT NULL,
+  user STRING NOT NULL,
+  role STRING NOT NULL,
+  content STRING NOT NULL,
+  tool_name STRING,
+  tool_args STRING,
+  tool_result STRING,
+  request_id STRING
+) USING DELTA;
+"""
+
+
 def setup_sql(config: Config) -> str:
-    return "\n\n".join(
-        [
-            f"-- q2dash-chat schema setup ({config.catalog}.{config.schema})",
-            f"CREATE SCHEMA IF NOT EXISTS `{config.catalog}`.`{config.schema}`;",
-            dashboards_ddl(config) + ";",
-            chat_messages_ddl(config) + ";",
-        ]
-    ) + "\n"
+    return render_setup_sql(
+        config.catalog,
+        config.schema,
+        config.volume,
+        config.dashboards_table,
+        config.chat_messages_table,
+    )
 
 
 class WorkspaceStore(Protocol):

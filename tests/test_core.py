@@ -82,10 +82,22 @@ class ConfigIdentityTests(unittest.TestCase):
         self.assertEqual(config.chat_full_table, "`q2dash`.`dashboards`.`chat_messages`")
         self.assertEqual(config.volume_root, "/Volumes/q2dash/dashboards/dashboards/q2dash")
         self.assertIn("${DATABRICKS_TOKEN}", config.databricks_source_uri)
+        # Catalog/schema/volume are required; no hidden defaults.
         with self.assertRaises(ConfigError):
-            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "bad;drop"})
+            load_config({"DATABRICKS_LLM_ENDPOINT": "x"})
+        with self.assertRaises(ConfigError):
+            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "acme", "Q2DASH_SCHEMA": "mine"})
+        with self.assertRaises(ConfigError):
+            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "bad;drop", "Q2DASH_SCHEMA": "mine", "Q2DASH_VOLUME": "vol"})
         with self.assertRaises(ConfigError):
             load_config({})
+        custom = make_config({"Q2DASH_CATALOG": "acme", "Q2DASH_SCHEMA": "analytics", "Q2DASH_VOLUME": "dash_vol"})
+        self.assertEqual(custom.volume_root, "/Volumes/acme/analytics/dash_vol/q2dash")
+        sql = setup_sql(custom)
+        self.assertIn("CREATE SCHEMA IF NOT EXISTS `acme`.`analytics`;", sql)
+        self.assertIn("CREATE VOLUME IF NOT EXISTS `acme`.`analytics`.`dash_vol`;", sql)
+        self.assertIn("`acme`.`analytics`.`dashboards`", sql)
+        self.assertNotIn("`q2dash`", sql)
 
     def test_user_identity_and_session_header(self):
         self.assertEqual(current_user({"x-forwarded-user": "jdoe", "Remote-User": "other"}, user_header="X-Forwarded-User"), "jdoe")
@@ -186,7 +198,9 @@ class StorageTests(unittest.TestCase):
         self.assertIn("pinned_tables ARRAY<STRING>", dashboards_ddl(config))
         self.assertIn("databricks", "databricks")  # schema comments kept in docs/setup.sql
         self.assertIn("tool_result STRING", chat_messages_ddl(config))
-        self.assertIn("CREATE SCHEMA IF NOT EXISTS", setup_sql(config))
+        sql = setup_sql(config)
+        self.assertIn("CREATE SCHEMA IF NOT EXISTS", sql)
+        self.assertIn("CREATE VOLUME IF NOT EXISTS", sql)
 
 
 class FakeSql:

@@ -20,8 +20,22 @@ to fall back to service-account or static Databricks credentials.
 
 ## 2. Databricks workspace objects
 
-Create the catalog/schema, volume, and tables using `sql/setup.sql` (edit names
-if needed). Grant the app user group:
+The app has **no default catalog, schema or volume names**. Set
+`Q2DASH_CATALOG`, `Q2DASH_SCHEMA` and `Q2DASH_VOLUME` explicitly first, then
+generate the DDL for those names and run it once in Databricks (for example
+with a SQL warehouse or `databricks sql`):
+
+```sh
+export Q2DASH_CATALOG=my_catalog
+export Q2DASH_SCHEMA=my_schema
+export Q2DASH_VOLUME=my_volume
+python -m q2dash_chat.setup_sql > setup.sql
+```
+
+`Q2DASH_DASHBOARDS_TABLE` and `Q2DASH_CHAT_TABLE` optionally override the
+two table names inside that schema (defaults `dashboards`, `chat_messages`).
+The generated script creates the schema, volume and both tables with the
+configured names. Grant the app user group:
 
 - `USE CATALOG`, `USE SCHEMA` on the workspace schema;
 - `SELECT`, `MODIFY` on the dashboards and chat messages tables;
@@ -34,7 +48,7 @@ the configured volume root to exist (`/Volumes/<catalog>/<schema>/<volume>/q2das
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `Q2DASH_CATALOG`, `Q2DASH_SCHEMA`, `Q2DASH_VOLUME` | yes in production | Workspace storage location |
+| `Q2DASH_CATALOG`, `Q2DASH_SCHEMA`, `Q2DASH_VOLUME` | yes (required, no defaults) | Workspace storage location |
 | `Q2DASH_DASHBOARDS_TABLE`, `Q2DASH_CHAT_TABLE` | optional | Table names (defaults `dashboards`, `chat_messages`) |
 | `DATABRICKS_HOST` | yes | Workspace URL |
 | `Q2DASH_DATABRICKS_WAREHOUSE_ID` (or `DATABRICKS_WAREHOUSE_ID`) | yes | SQL warehouse for workspace table statements |

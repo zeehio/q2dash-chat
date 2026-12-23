@@ -74,9 +74,14 @@ def _env(name: str, default: str | None = None) -> str | None:
 def load_config(env: dict[str, str] | None = None) -> Config:
     source = os.environ if env is None else env
     get = lambda name, default=None: (source.get(name) or "").strip() or default
-    catalog = _ident("Q2DASH_CATALOG", get("Q2DASH_CATALOG", "q2dash"))
-    schema = _ident("Q2DASH_SCHEMA", get("Q2DASH_SCHEMA", "dashboards"))
-    volume = _ident("Q2DASH_VOLUME", get("Q2DASH_VOLUME", "dashboards"))
+    def required(name: str) -> str:
+        value = get(name)
+        if not value:
+            raise ConfigError(f"{name} is required (q2dash-chat does not assume catalog/schema/volume names)")
+        return value
+    catalog = _ident("Q2DASH_CATALOG", required("Q2DASH_CATALOG"))
+    schema = _ident("Q2DASH_SCHEMA", required("Q2DASH_SCHEMA"))
+    volume = _ident("Q2DASH_VOLUME", required("Q2DASH_VOLUME"))
     dashboards_table = _ident("Q2DASH_DASHBOARDS_TABLE", get("Q2DASH_DASHBOARDS_TABLE", "dashboards"))
     chat_messages_table = _ident("Q2DASH_CHAT_TABLE", get("Q2DASH_CHAT_TABLE", "chat_messages"))
     llm_endpoint = get("DATABRICKS_LLM_ENDPOINT", "")

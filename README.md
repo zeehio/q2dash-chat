@@ -36,7 +36,7 @@ Databricks is the data source, LLM gateway, and durable workspace store.
 - `manifest.json` — Shiny for Python manifest requesting the Connect API
   Visitor API Key integration and a Databricks Viewer integration.
 - `requirements.txt` — Python dependencies installed by Connect.
-- `sql/setup.sql` — catalog/schema/volume/tables setup.
+- `q2dash_chat/setup_sql.py` — generates workspace DDL for the explicitly configured catalog/schema/volume (`python -m q2dash_chat.setup_sql`); no names are assumed.
 - `docs/` — architecture, setup and local development.
 - `tests/` — unit tests with in-memory/fake adapters (no network).
 
