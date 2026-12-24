@@ -1,12 +1,16 @@
 """SQLAlchemy Inspector-based catalog client for arbitrary SQL databases."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
 
 from .catalog import CatalogError
+from .profiling import profile_table as build_profile
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$-]*$")
 
 
 def _strip_identifier(value: str) -> str:
@@ -18,13 +22,13 @@ def _strip_identifier(value: str) -> str:
 
 def split_table_name(full_name: str) -> tuple[str | None, str | None, str]:
     parts = [_strip_identifier(p) for p in str(full_name).strip().split(".") if p.strip()]
+    if len(parts) not in (1, 2, 3) or any(not _IDENT.match(part) for part in parts):
+        raise CatalogError(f"invalid table name {full_name!r}")
     if len(parts) == 3:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2:
         return None, parts[0], parts[1]
-    if len(parts) == 1:
-        return None, None, parts[0]
-    raise CatalogError(f"invalid table name {full_name!r}")
+    return None, None, parts[0]
 
 
 class SqlAlchemyCatalogClient:
@@ -117,4 +121,50 @@ class SqlAlchemyCatalogClient:
                     "properties": {},
                 }
             )
+        return result
+
+    def profile_table(
+        self,
+        full_name: str,
+        columns: list[str] | None = None,
+        top_n: int = 20,
+    ) -> dict[str, Any]:
+        _catalog, schema, table = split_table_name(full_name)
+        lookup_schema = "main" if self.backend == "sqlite" else schema
+        quote = self._engine.dialect.identifier_preparer.quote
+        table_sql = quote(table)
+        if lookup_schema:
+            table_sql = f"{quote(lookup_schema)}.{table_sql}"
+        try:
+            raw_columns = self._inspector.get_columns(table, schema=lookup_schema)
+        except Exception as exc:
+            raise CatalogError(f"cannot profile table {full_name!r}: {exc}") from exc
+        all_columns = [
+            {"name": str(col.get("name", "")), "type": str(col.get("type", ""))}
+            for col in raw_columns
+        ]
+
+        def query(sql: str) -> list[dict[str, Any]]:
+            with self._engine.connect() as conn:
+                return [dict(row) for row in conn.execute(text(sql)).mappings().all()]
+
+        if self.backend in ("mysql", "mariadb"):
+            length_expr = lambda quoted: f"CHAR_LENGTH(CAST({quoted} AS CHAR))"
+        else:
+            length_expr = lambda quoted: f"LENGTH(CAST({quoted} AS TEXT))"
+        try:
+            result = build_profile(
+                query=query,
+                table_sql=table_sql,
+                all_columns=all_columns,
+                quote_ident=quote,
+                length_expr=length_expr,
+                columns=columns,
+                top_n=top_n,
+            )
+        except CatalogError:
+            raise
+        except Exception as exc:
+            raise CatalogError(f"could not profile table {full_name!r}: {exc}") from exc
+        result["table"] = f"main.main.{table}" if self.backend == "sqlite" else full_name
         return result

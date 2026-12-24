@@ -15,7 +15,7 @@ from q2dash_chat.models import ChatMessage, Dashboard
 from q2dash_chat.sources import expanded_sqlalchemy_url, source_credentials, source_dialect
 from q2dash_chat.sqlcatalog import SqlAlchemyCatalogClient
 from q2dash_chat.publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
-from q2dash_chat.service import ChatService, PREVIEW_MAX_ROWS, referenced_tables, starter_qmd
+from q2dash_chat.service import ChatService, PREVIEW_MAX_ROWS, referenced_tables, starter_qmd, tool_schemas
 from q2dash_chat.storage import (
     DatabricksStore, LocalStore, MemoryStore, PermissionError_, SqlAppStore, StoreError,
     chat_messages_ddl, dashboards_ddl, setup_sql,
@@ -25,6 +25,7 @@ from q2dash_chat.storage import (
 class FakeCatalogClient:
     def __init__(self):
         self.calls = []
+        self.profile_calls = []
     def list_catalogs(self):
         return ["main", "analytics"]
     def list_schemas(self, catalog):
@@ -60,6 +61,27 @@ class FakeCatalogClient:
                 col.pop("comment", None)
                 col.pop("nullable", None)
         return table
+
+    def profile_table(self, full_name, columns=None, top_n=20):
+        self.profile_calls.append((full_name, columns, top_n))
+        return {
+            "table": full_name,
+            "row_count": 10,
+            "columns": {
+                "region": {
+                    "type": "TEXT",
+                    "distinct_count": 2,
+                    "null_count": 0,
+                    "non_null_count": 10,
+                    "cardinality": "boolean",
+                    "values": [{"value": "North", "count": 6}, {"value": "South", "count": 4}],
+                    "truncated": False,
+                    "min_value_length": 5,
+                    "max_value_length": 5,
+                }
+            },
+            "truncated_columns": False,
+        }
 
 
 def make_config(env=None):
@@ -470,6 +492,24 @@ class ServiceAgentTests(unittest.TestCase):
         self.assertEqual(result.reply, "Done.")
         self.assertEqual(result.traces[0].tool_name, "list_catalogs")
 
+    def test_profile_table_tool_is_exposed_bounded_and_cached(self):
+        dash = self.service.create_dashboard("alice", "Profile", "local")
+        self.responses = [
+            LlmResponse(tool_calls=[ToolCall(id="p1", name="profile_table", arguments=json.dumps({"full_name": "main.main.orders", "top_n": 5}))]),
+            LlmResponse(content="Profiled orders."),
+        ]
+        result = self.service.run_turn(dash.id, "alice", "profile orders", {"X-Forwarded-User": "alice"})
+        self.assertEqual(result.traces[0].tool_name, "profile_table")
+        self.assertIn('"distinct_count": 2', self.service.messages(dash.id, "alice")[1].tool_result if False else result.traces[0].tool_result)
+        self.assertEqual(self.catalog_client.profile_calls, [("main.main.orders", None, 5)])
+        self.responses = [
+            LlmResponse(tool_calls=[ToolCall(id="p2", name="profile_table", arguments=json.dumps({"full_name": "main.main.orders", "top_n": 5}))]),
+            LlmResponse(content="Already profiled."),
+        ]
+        self.service.run_turn(dash.id, "alice", "profile again", {"X-Forwarded-User": "alice"})
+        self.assertEqual(len(self.catalog_client.profile_calls), 1)
+        self.assertIn("profile_table", json.dumps(tool_schemas()))
+
     def test_preview_document_embeds_referenced_tables_and_is_bounded(self):
         dash = self.service.create_dashboard("alice", "Preview", "local")
         # Starter draft has no models: export with no tables (embedded runtime only).
@@ -589,6 +629,39 @@ class SqlAxisTests(unittest.TestCase):
                 detailed = client.describe_table("main.main.orders", detailed=True)
                 self.assertEqual(detailed["full_name"], "main.main.orders")
                 self.assertIn("nullable", detailed["columns"][0])
+            finally:
+                client.close()
+
+    def test_sqlalchemy_profile_table_low_high_cardinality(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.sqlite"
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE sales (region TEXT, order_id INTEGER, amount REAL)")
+            rows = [("North" if i <= 20 else "South", i, float(i * 10) if i != 3 else None) for i in range(1, 36)]
+            con.executemany("INSERT INTO sales VALUES (?, ?, ?)", rows)
+            con.commit(); con.close()
+            client = SqlAlchemyCatalogClient(f"sqlite:///{path}")
+            try:
+                profile = client.profile_table("main.sales", columns=["region", "order_id", "amount"], top_n=2)
+                self.assertEqual(profile["row_count"], 35)
+                region = profile["columns"]["region"]
+                self.assertEqual(region["distinct_count"], 2)
+                self.assertEqual(region["cardinality"], "boolean")
+                self.assertEqual(region["max_value_length"], 5)
+                self.assertEqual(region["values"], [{"value": "North", "count": 20}, {"value": "South", "count": 15}])
+                self.assertFalse(region["truncated"])
+                order = profile["columns"]["order_id"]
+                self.assertEqual(order["distinct_count"], 35)
+                self.assertEqual(order["cardinality"], "high_cardinality")
+                self.assertEqual(len(order["values"]), 2)
+                self.assertTrue(order["truncated"])
+                amount = profile["columns"]["amount"]
+                self.assertEqual(amount["null_count"], 1)
+                self.assertEqual(amount["numeric_summary"]["min"], 10.0)
+                self.assertEqual(amount["numeric_summary"]["max"], 350.0)
+                self.assertAlmostEqual(amount["numeric_summary"]["mean"], sum(float(i * 10) for i in range(1, 36) if i != 3) / 34)
+                with self.assertRaises(CatalogError):
+                    client.profile_table("main.sales", columns=["missing"])
             finally:
                 client.close()
 

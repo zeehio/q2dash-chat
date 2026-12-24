@@ -52,6 +52,17 @@ class CatalogService:
     def describe(self, full_name: str, detailed: bool = False) -> dict[str, Any]:
         return self.client.describe_table(validate_full_name(full_name), detailed=detailed)
 
+    def profile_table(
+        self,
+        full_name: str,
+        columns: list[str] | None = None,
+        top_n: int = 20,
+    ) -> dict[str, Any]:
+        profiler = getattr(self.client, "profile_table", None)
+        if profiler is None:
+            raise CatalogError("this catalog adapter does not support column profiling")
+        return profiler(validate_full_name(full_name), columns=columns, top_n=top_n)
+
     def compact(self, full_name: str) -> dict[str, Any]:
         return self.describe(full_name, detailed=False)
 

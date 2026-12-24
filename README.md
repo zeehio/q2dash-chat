@@ -29,8 +29,12 @@ and can export a Shiny bundle to a folder for another process to publish.
   (Databricks OAuth through Connect's Databricks Viewer integration).
 - SQLAlchemy Inspector + sqlglot catalog tools for generic SQL databases
   (`list_catalogs`, `list_schemas`, `list_tables`, `describe_table`,
-  `load_table_context`, `unpin_table`); SQLite is first-class and normalized
-  to a `main` catalog/schema. Databricks keeps its SDK catalog adapter.
+  `load_table_context`, `unpin_table`, `profile_table`); SQLite is first-class
+  and normalized to a `main` catalog/schema. Databricks keeps its SDK catalog
+  adapter. `profile_table` gives the assistant bounded, read-only column
+  profiles (distinct/null counts, low-cardinality/top values, label lengths
+  and numeric min/max/mean) so it can choose plot types and label rotation
+  without raw SQL access.
 - The bundled q2dash authoring Skill is loaded into the system prompt, with
   q2dash inspection/validation/studio tools.
 - Interactive preview: the preview iframe runs q2dash's standalone browser

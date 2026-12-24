@@ -123,7 +123,12 @@ def tool_schemas() -> list[dict[str, Any]]:
             "operation": {"type": "object", "description": "Studio operation object with an `op` field."},
         }, ["operation"]),
         fn("q2dash_set_source", "Replace the whole working QMD source. Prefer targeted q2dash_apply_operation edits when possible.", {"source": {"type": "string"}}, ["source"]),
-        fn("q2dash_validate", "Validate the working dashboard against live data using the viewer's Databricks credentials."),
+        fn("profile_table", "Profile columns of a dashboard table with read-only aggregate queries: distinct/null counts, cardinality class, distinct/top values with frequencies, label lengths and numeric min/max/mean. Use before choosing plot types, category ordering or label rotation. No raw SQL; bounded and cached.", {
+            "full_name": {"type": "string", "description": "catalog.schema.table (SQLite accepts main.table or main.main.table)"},
+            "columns": {"type": "array", "items": {"type": "string"}, "description": "Optional column names; defaults to the first 20 columns"},
+            "top_n": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Number of values to return for high-cardinality columns (default 20)"},
+        }, ["full_name"]),
+        fn("q2dash_validate", "Validate the working dashboard against live data using the dashboard source credentials."),
     ]
     # end
 
@@ -225,6 +230,27 @@ class ToolRuntime:
             self.dashboard.working_qmd = source
             info = self.service.bridge.inspect(source, self.service.work_base())
             return {"ok": True, "inspect": info}
+        if name == "profile_table":
+            full_name = str(args["full_name"])
+            columns = args.get("columns")
+            if columns is not None and (
+                not isinstance(columns, list) or not all(isinstance(c, str) and c.strip() for c in columns)
+            ):
+                raise ValueError("columns must be a list of column names")
+            top_n = args.get("top_n", 20)
+            if isinstance(top_n, bool) or not isinstance(top_n, int) or not (1 <= top_n <= 50):
+                raise ValueError("top_n must be an integer between 1 and 50")
+            key = (
+                self.dashboard.id,
+                self.source.name,
+                full_name.lower(),
+                tuple(c.lower() for c in columns) if columns is not None else None,
+                top_n,
+            )
+            cache = self.service._profile_cache
+            if key not in cache:
+                cache[key] = self.catalog.profile_table(full_name, columns=columns, top_n=top_n)
+            return cache[key]
         if name == "q2dash_validate":
             return self.service.bridge.validate_live(
                 self.dashboard.working_qmd, self.service.work_base(), dict(self.credentials)
@@ -256,6 +282,7 @@ class ChatService:
         self.llm = llm
         self.publisher = publisher
         self._skill: str | None = None
+        self._profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def work_base(self) -> str:
         return tempfile.gettempdir()
@@ -408,7 +435,7 @@ class ChatService:
             [
                 "You are q2dash-chat, a dashboard authoring assistant.",
                 f"Dashboard data source: {source.name} (SQL dialect: {source_dialect(source)}). Inspect metadata before writing SQL. For SQLite, metadata tools use catalog/schema `main` (and describe_table accepts main.main.table or main.table), but SQL should reference tables as bare names or main.table (not main.main.table). For catalog databases use catalog.schema.table.",
-                "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
+                "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Before choosing a plot type, axis ordering or label rotation, call profile_table to inspect distinct counts, top/low-cardinality values, nulls and max label lengths. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
                 "## q2dash Skill\n" + self.skill(),
                 "## Accessible catalogs and schemas (directory cache; use tools for tables)\n" + directory_text,
                 "## Pinned tables (compact schema context)\n" + pinned,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from typing import Any, Protocol
 
 from .config import Config
@@ -14,6 +15,7 @@ class CatalogClient(Protocol):
     def list_schemas(self, catalog: str) -> list[str]: ...
     def list_tables(self, catalog: str, schema: str) -> list[str]: ...
     def describe_table(self, full_name: str, detailed: bool = False) -> dict[str, Any]: ...
+    def profile_table(self, full_name: str, columns: list[str] | None = None, top_n: int = 20) -> dict[str, Any]: ...
 
 
 def _workspace(config: Config, token: str) -> Any:
@@ -28,6 +30,8 @@ class SdkCatalogClient:
     """Lists Unity Catalog metadata using a viewer-scoped Databricks token."""
 
     def __init__(self, config: Config, token: str) -> None:
+        self.config = config
+        self.token = token
         self.client = _workspace(config, token)
 
     def list_catalogs(self) -> list[str]:
@@ -82,6 +86,40 @@ class SdkCatalogClient:
                     "properties": getattr(table, "properties", None) or {},
                 }
             )
+        return result
+
+    def profile_table(
+        self,
+        full_name: str,
+        columns: list[str] | None = None,
+        top_n: int = 20,
+    ) -> dict[str, Any]:
+        from .profiling import profile_table as build_profile
+
+        parts = [part.strip().strip("`") for part in str(full_name).strip().split(".") if part.strip()]
+        ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_$-]*$")
+        if len(parts) != 3 or any(not ident.match(part) for part in parts):
+            raise ValueError("Databricks table profiling requires catalog.schema.table")
+        if not self.config.databricks_warehouse_id:
+            raise AuthError("Q2DASH_DATABRICKS_WAREHOUSE_ID (or DATABRICKS_WAREHOUSE_ID) is required to profile Databricks tables")
+        table = self.describe_table(full_name, detailed=False)
+        all_columns = [{"name": str(col.get("name", "")), "type": str(col.get("type", ""))} for col in table.get("columns", [])]
+        client = SdkSqlClient(self.config, self.token)
+        table_sql = ".".join(f"`{part}`" for part in parts)
+
+        def query(sql: str) -> list[dict[str, Any]]:
+            return client.query(sql)
+
+        result = build_profile(
+            query=query,
+            table_sql=table_sql,
+            all_columns=all_columns,
+            quote_ident=lambda name: f"`{name.replace('`', '``')}`",
+            length_expr=lambda quoted: f"LENGTH({quoted})",
+            columns=columns,
+            top_n=top_n,
+        )
+        result["table"] = full_name
         return result
 
 

@@ -167,6 +167,16 @@ its table context.
   is outside the UI in this version. A missing source at use time is an
   explicit error, never a fallback.
 
+`profile_table(full_name, columns?, top_n?)` returns bounded read-only column
+profiles for a table: `row_count`, per-column `distinct_count`, `null_count`,
+`cardinality` (`all_null`, `constant`, `boolean`, `low_cardinality`,
+`high_cardinality`), values (all values with counts up to 30 distinct; top-N
+otherwise, max 50), `min_value_length`/`max_value_length` for string-like
+columns, and `numeric_summary` min/max/mean for numeric columns. It only runs
+validated aggregate/group-by queries (no raw SQL tool) and results are cached
+per session/dashboard/source/table/columns/top_n. Databricks viewer sources
+need `Q2DASH_DATABRICKS_WAREHOUSE_ID` for profiling.
+
 Catalog tools keep the same contract: SQLite reports catalog/schema `main` and
 `describe_table` accepts `main.<table>` or `main.main.<table>` (SQL should
 reference tables as bare names or `main.<table>`); other databases use the

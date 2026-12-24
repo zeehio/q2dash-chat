@@ -44,7 +44,9 @@ require `Q2DASH_AUTH=connect`.
    `OpenAiCompatibleLlmProvider` or `DatabricksLlmGateway`.
 6. Tool calls run with the source credentials:
    - metadata: `list_catalogs`, `list_schemas`, `list_tables`,
-     `load_table_context`, `describe_table`, `unpin_table`;
+     `load_table_context`, `describe_table`, `unpin_table`, `profile_table`
+     (bounded aggregate profiling of columns: distinct/null counts, values,
+     label lengths and numeric summaries; cached on the service);
    - q2dash (installed `q2dash==0.1.4` wheel): inspect,
      `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed

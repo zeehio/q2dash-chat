@@ -20,6 +20,10 @@ _Avoid_: Commit, revision
 A table whose compact schema is attached to a **Dashboard** for the assistant's context.
 _Avoid_: Selected table, schema cache
 
+**Table Profile**:
+A bounded, read-only summary of a table's columns (distinct/null counts, low-cardinality or top values, label lengths and numeric ranges) used by the assistant to choose visuals and labels.
+_Avoid_: Data dump, sample
+
 ### Persistence
 
 **App Backend**:

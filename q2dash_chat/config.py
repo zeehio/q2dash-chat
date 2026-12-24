@@ -173,7 +173,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     dashboards_table = _ident("Q2DASH_DASHBOARDS_TABLE", get("Q2DASH_DASHBOARDS_TABLE") or "dashboards")
     chat_messages_table = _ident("Q2DASH_CHAT_TABLE", get("Q2DASH_CHAT_TABLE") or "chat_messages")
     databricks_host = None
-    databricks_warehouse_id = None
+    databricks_warehouse_id = get("Q2DASH_DATABRICKS_WAREHOUSE_ID") or get("DATABRICKS_WAREHOUSE_ID")
     if app_backend == "sql":
         if not app_db_url:
             raise ConfigError("Q2DASH_APP_DB_URL is required when Q2DASH_APP_BACKEND=sql")
@@ -185,7 +185,6 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         catalog = _ident("Q2DASH_CATALOG", get("Q2DASH_CATALOG") or "")
         schema = _ident("Q2DASH_SCHEMA", get("Q2DASH_SCHEMA") or "")
         volume = _ident("Q2DASH_VOLUME", get("Q2DASH_VOLUME") or "")
-        databricks_warehouse_id = get("Q2DASH_DATABRICKS_WAREHOUSE_ID") or get("DATABRICKS_WAREHOUSE_ID")
         if not databricks_warehouse_id:
             raise ConfigError(
                 "Q2DASH_DATABRICKS_WAREHOUSE_ID (or DATABRICKS_WAREHOUSE_ID) is required when Q2DASH_APP_BACKEND=databricks"
