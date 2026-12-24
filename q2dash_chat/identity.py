@@ -33,5 +33,17 @@ def current_user(headers: Mapping[str, str] | None, *, user_header: str = "X-For
     return user
 
 
+def resolve_user(headers: Mapping[str, str] | None, config) -> str:
+    """Resolve the current user according to the explicit auth axis."""
+    if config.auth_mode == "local":
+        return config.local_user
+    if config.auth_mode == "header":
+        user = header(headers, config.user_header) if config.user_header else None
+        if not user:
+            raise IdentityError(f"no authenticated user found in trusted header {config.user_header!r}")
+        return user
+    return current_user(headers, user_header=config.user_header or "X-Forwarded-User")
+
+
 def user_session_token(headers: Mapping[str, str] | None) -> str | None:
     return header(headers, "Posit-Connect-User-Session-Token")

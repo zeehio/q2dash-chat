@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 import urllib.request
@@ -9,12 +10,14 @@ from q2dash_chat.bridge import TestBridge
 from q2dash_chat.catalog import CatalogError, CatalogService, validate_full_name
 from q2dash_chat.config import ConfigError, load_config
 from q2dash_chat.identity import IdentityError, current_user, user_session_token
-from q2dash_chat.llm import DatabricksLlmGateway, LlmResponse, ScriptedLlmProvider, ToolCall, gateway_tags
+from q2dash_chat.llm import DatabricksLlmGateway, LlmResponse, ScriptedLlmProvider, ToolCall, gateway_tags, make_llm_provider
 from q2dash_chat.models import ChatMessage, Dashboard
+from q2dash_chat.sources import expanded_sqlalchemy_url, source_credentials, source_dialect
+from q2dash_chat.sqlcatalog import SqlAlchemyCatalogClient
 from q2dash_chat.publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
 from q2dash_chat.service import ChatService, PREVIEW_MAX_ROWS, referenced_tables, starter_qmd
 from q2dash_chat.storage import (
-    DatabricksStore, LocalStore, MemoryStore, PermissionError_, StoreError,
+    DatabricksStore, LocalStore, MemoryStore, PermissionError_, SqlAppStore, StoreError,
     chat_messages_ddl, dashboards_ddl, setup_sql,
 )
 
@@ -61,14 +64,23 @@ class FakeCatalogClient:
 
 def make_config(env=None):
     base = {
+        "Q2DASH_AUTH": "connect",
+        "Q2DASH_PUBLISHER": "connect",
+        "Q2DASH_APP_BACKEND": "databricks",
+        "Q2DASH_LLM_PROVIDER": "databricks",
         "Q2DASH_CATALOG": "q2dash",
         "Q2DASH_SCHEMA": "dashboards",
         "Q2DASH_VOLUME": "dashboards",
+        "Q2DASH_DATABRICKS_WAREHOUSE_ID": "wh-1",
         "DATABRICKS_LLM_ENDPOINT": "q2dash-llm",
         "DATABRICKS_HOST": "https://dbc.example.com",
         "Q2DASH_APP_NAME": "q2dash-chat",
-        "Q2DASH_DATABRICKS_SOURCE_URI": "databricks://token:${DATABRICKS_TOKEN}@dbc.example.com/sql/1.0/warehouses/abc",
-        "Q2DASH_DEV_DATABRICKS_TOKEN": "dev-db-token",
+        "Q2DASH_DATA_SOURCES": json.dumps({
+            "warehouse": {
+                "reader": "databricks://token:${DATABRICKS_TOKEN}@dbc.example.com/sql/1.0/warehouses/abc",
+                "auth": "connect_databricks_viewer",
+            }
+        }),
     }
     if env:
         base.update(env)
@@ -76,21 +88,29 @@ def make_config(env=None):
 
 
 class ConfigIdentityTests(unittest.TestCase):
-    def test_config_validation_and_defaults(self):
+    def test_config_validation_and_axes(self):
         config = make_config()
         self.assertEqual(config.dashboards_full_table, "`q2dash`.`dashboards`.`dashboards`")
         self.assertEqual(config.chat_full_table, "`q2dash`.`dashboards`.`chat_messages`")
         self.assertEqual(config.volume_root, "/Volumes/q2dash/dashboards/dashboards/q2dash")
-        self.assertIn("${DATABRICKS_TOKEN}", config.databricks_source_uri)
-        # Catalog/schema/volume are required; no hidden defaults.
-        with self.assertRaises(ConfigError):
-            load_config({"DATABRICKS_LLM_ENDPOINT": "x"})
-        with self.assertRaises(ConfigError):
-            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "acme", "Q2DASH_SCHEMA": "mine"})
-        with self.assertRaises(ConfigError):
-            load_config({"DATABRICKS_LLM_ENDPOINT": "x", "Q2DASH_CATALOG": "bad;drop", "Q2DASH_SCHEMA": "mine", "Q2DASH_VOLUME": "vol"})
+        self.assertEqual(config.auth_mode, "connect")
+        self.assertEqual(config.app_backend, "databricks")
+        self.assertIn("warehouse", config.data_sources)
+        self.assertTrue(config.data_sources["warehouse"].is_databricks_viewer)
         with self.assertRaises(ConfigError):
             load_config({})
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_CATALOG": "bad;drop"})
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_DATA_SOURCES": "{}"})
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_AUTH": "local"})  # viewer sources require connect
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_PUBLISHER": "connect", "Q2DASH_AUTH": "header", "Q2DASH_USER_HEADER": "X-User"})
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_AUTH": "header", "Q2DASH_PUBLISHER": "none", "Q2DASH_LLM_PROVIDER": "openai_compatible",
+                         "Q2DASH_LLM_BASE_URL": "https://llm.example/v1", "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
+                         "Q2DASH_APP_BACKEND": "sql", "Q2DASH_APP_DB_URL": "sqlite:///app.db", "Q2DASH_APP_FILES_DIR": "/tmp/f"})
         custom = make_config({"Q2DASH_CATALOG": "acme", "Q2DASH_SCHEMA": "analytics", "Q2DASH_VOLUME": "dash_vol"})
         self.assertEqual(custom.volume_root, "/Volumes/acme/analytics/dash_vol/q2dash")
         sql = setup_sql(custom)
@@ -99,13 +119,50 @@ class ConfigIdentityTests(unittest.TestCase):
         self.assertIn("`acme`.`analytics`.`dashboards`", sql)
         self.assertNotIn("`q2dash`", sql)
 
+    def test_local_sql_openai_config_axes(self):
+        local = make_config({
+            "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
+            "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_USER": "alice",
+            "Q2DASH_APP_DB_URL": "sqlite:////tmp/app.sqlite", "Q2DASH_APP_FILES_DIR": "/tmp/files",
+            "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1", "Q2DASH_LLM_MODEL": "openai/test",
+            "Q2DASH_LLM_API_KEY": "secret-key", "Q2DASH_LLM_HEADERS_JSON": '{"X-Title": "q2dash-chat"}',
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_EXPORT_DIR": "/tmp/exports",
+        })
+        self.assertEqual(local.auth_mode, "local")
+        self.assertEqual(local.local_user, "alice")
+        self.assertEqual(local.llm_headers, {"X-Title": "q2dash-chat"})
+        self.assertEqual(local.data_sources["local"].auth, "env")
+        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.1.4\n")
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
+                         "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_LLM_BASE_URL": "https://llm/v1",
+                         "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k", "Q2DASH_APP_FILES_DIR": "/tmp/f"})
+
     def test_user_identity_and_session_header(self):
         self.assertEqual(current_user({"x-forwarded-user": "jdoe", "Remote-User": "other"}, user_header="X-Forwarded-User"), "jdoe")
         self.assertEqual(current_user({"Remote-User": "fallback"}), "fallback")
-        self.assertEqual(current_user({}, dev_user="dev"), "dev")
         with self.assertRaises(IdentityError):
             current_user({})
         self.assertEqual(user_session_token({"posit-connect-user-session-token": "tok"}), "tok")
+        from q2dash_chat.identity import resolve_user
+        header_cfg = make_config({
+            "Q2DASH_AUTH": "header", "Q2DASH_PUBLISHER": "none", "Q2DASH_LLM_PROVIDER": "openai_compatible",
+            "Q2DASH_LLM_BASE_URL": "https://llm/v1", "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
+            "Q2DASH_APP_BACKEND": "sql", "Q2DASH_APP_DB_URL": "sqlite:///app.db", "Q2DASH_APP_FILES_DIR": "/tmp/f",
+            "Q2DASH_USER_HEADER": "X-Trusted-User",
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+        })
+        self.assertEqual(resolve_user({"X-Trusted-User": "bob"}, header_cfg), "bob")
+        with self.assertRaises(IdentityError):
+            resolve_user({"X-Forwarded-User": "bob"}, header_cfg)
+        local_cfg = make_config({
+            "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_LLM_PROVIDER": "openai_compatible",
+            "Q2DASH_LLM_BASE_URL": "https://llm/v1", "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
+            "Q2DASH_APP_BACKEND": "sql", "Q2DASH_APP_DB_URL": "sqlite:///app.db", "Q2DASH_APP_FILES_DIR": "/tmp/f",
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+        })
+        self.assertEqual(resolve_user({}, local_cfg), "local")
 
     def test_catalog_service_validates_names_and_caches(self):
         client = FakeCatalogClient()
@@ -155,11 +212,11 @@ class ConfigIdentityTests(unittest.TestCase):
 class StorageTests(unittest.TestCase):
     def test_memory_store_ownership_versions_and_messages(self):
         store = MemoryStore()
-        alice = store.create_dashboard("alice", "Sales Overview!", "qmd-1")
+        alice = store.create_dashboard("alice", "Sales Overview!", "qmd-1", "local")
         self.assertEqual(alice.slug, "sales-overview")
         self.assertEqual([d.id for d in store.list_dashboards("alice")], [alice.id])
         self.assertEqual(store.list_dashboards("bob"), [])
-        bob = store.create_dashboard("bob", "Sales Overview!", "bob-qmd")
+        bob = store.create_dashboard("bob", "Sales Overview!", "bob-qmd", "local")
         self.assertEqual(bob.slug, "sales-overview")
         with self.assertRaises(PermissionError_):
             store.get_dashboard(alice.id, "bob")
@@ -184,7 +241,7 @@ class StorageTests(unittest.TestCase):
     def test_local_store_persists_and_ddl_matches_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = LocalStore(tmp)
-            dash = store.create_dashboard("alice", "Demo", "qmd")
+            dash = store.create_dashboard("alice", "Demo", "qmd", "local")
             version = store.save_version(dash.id, "alice", "qmd-v1")
             store.append_messages([ChatMessage(id="m1", dashboard_id=dash.id, created_at="2026-01-01T00:00:00.000Z", user="alice", role="user", content="hello")])
             again = LocalStore(tmp)
@@ -196,6 +253,8 @@ class StorageTests(unittest.TestCase):
         self.assertIn("editors ARRAY<STRING>", dashboards_ddl(config))
         self.assertIn("working_qmd STRING", dashboards_ddl(config))
         self.assertIn("pinned_tables ARRAY<STRING>", dashboards_ddl(config))
+        self.assertIn("files_path STRING", dashboards_ddl(config))
+        self.assertIn("data_source STRING", dashboards_ddl(config))
         self.assertIn("databricks", "databricks")  # schema comments kept in docs/setup.sql
         self.assertIn("tool_result STRING", chat_messages_ddl(config))
         sql = setup_sql(config)
@@ -249,8 +308,8 @@ class DatabricksStoreTests(unittest.TestCase):
         now = "2026-01-01T00:00:00.000Z"
         sql.rows = [{
             "id": "d1", "name": "Demo", "slug": "demo", "owner": "alice", "editors": ["bob"],
-            "volume_path": "/Volumes/x/y/z/dashboards/demo", "current_version": None, "working_qmd": "qmd",
-            "pinned_tables": ["main.retail.orders"], "connect_content_guid": None, "connect_content_url": None,
+            "files_path": "/Volumes/x/y/z/dashboards/demo", "current_version": None, "working_qmd": "qmd",
+            "pinned_tables": ["main.retail.orders"], "data_source": "warehouse", "connect_content_guid": None, "connect_content_url": None,
             "publish_status": "draft", "created_at": now, "updated_at": now,
         }]
         # A tiny SQL dispatcher for the few queries in this test.
@@ -297,7 +356,17 @@ class FakePublisher:
 
 class ServiceAgentTests(unittest.TestCase):
     def setUp(self):
-        self.config = make_config({"Q2DASH_LOCAL_ROOT": tempfile.mkdtemp(prefix="q2dash-test-")})
+        self.tmp = tempfile.mkdtemp(prefix="q2dash-test-")
+        self.config = make_config({
+            "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
+            "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_USER": "alice",
+            "Q2DASH_APP_DB_URL": f"sqlite:///{self.tmp}/app.sqlite",
+            "Q2DASH_APP_FILES_DIR": f"{self.tmp}/files",
+            "Q2DASH_EXPORT_DIR": f"{self.tmp}/exports",
+            "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1", "Q2DASH_LLM_MODEL": "openai/test",
+            "Q2DASH_LLM_API_KEY": "test-llm-key",
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+        })
         self.store = MemoryStore()
         self.bridge = TestBridge(skill="Q2DASH SKILL CONTENT")
         self.catalog_client = FakeCatalogClient()
@@ -307,7 +376,7 @@ class ServiceAgentTests(unittest.TestCase):
         self.service = ChatService(
             self.config, self.store, self.bridge,
             StaticDatabricksTokenProvider("viewer-dbtoken"),
-            lambda token: CatalogService(self.catalog_client),
+            lambda source, token: CatalogService(self.catalog_client),
             self.llm, self.publisher,
         )
 
@@ -316,8 +385,8 @@ class ServiceAgentTests(unittest.TestCase):
 
     def test_chat_turn_schema_context_operations_and_publish(self):
         service = self.service
-        dash = service.create_dashboard("alice", "Sales dashboard")
-        self.assertIn("${DATABRICKS_TOKEN}", dash.working_qmd)
+        dash = service.create_dashboard("alice", "Sales dashboard", "local")
+        self.assertIn("sqlite:////tmp/source.sqlite", dash.working_qmd)
         self.assertIn("::: {.tab", dash.working_qmd)
         self.assertEqual([d.id for d in service.list_dashboards("alice")], [dash.id])
         self.assertEqual(service.list_dashboards("bob"), [])
@@ -344,7 +413,7 @@ class ServiceAgentTests(unittest.TestCase):
         self.assertIn('"catalog": "analytics"', system)
         self.assertEqual(first_call["user"], "alice")
         self.assertEqual(first_call["app_name"], "q2dash-chat")
-        self.assertEqual(first_call["databricks_token"], "viewer-dbtoken")
+        self.assertEqual(first_call["databricks_token"], "")
         # Stored transcript: user + 4 compact tool traces + assistant.
         stored = service.messages(dash.id, "alice")
         self.assertEqual([m.role for m in stored], ["user", "tool", "tool", "tool", "tool", "assistant"])
@@ -375,6 +444,10 @@ class ServiceAgentTests(unittest.TestCase):
         self.assertEqual(published.connect_content_url, "https://connect.example/content/guid-1/")
         self.assertEqual(published.publish_status, "published")
         self.assertTrue(self.publisher.calls[-1][4])
+        exported, bundle_path = service.export_bundle(dash.id, "alice")
+        self.assertTrue(Path(bundle_path, "app.py").is_file())
+        self.assertTrue(bundle_path.startswith(f"{self.tmp}/exports/"))
+        self.assertEqual(exported.publish_status, "published")
 
         # Sharing: bob becomes editor and can edit; charlie cannot see it; only owner deletes.
         service.set_editors(dash.id, "alice", ["bob"])
@@ -387,30 +460,24 @@ class ServiceAgentTests(unittest.TestCase):
         service.clear_messages(dash.id, "bob")
         self.assertEqual(service.messages(dash.id, "alice"), [])
 
-    def test_missing_databricks_token_fails_early_and_json_tool_fallback(self):
-        dash = self.service.create_dashboard("alice", "Broken")
-        provider = StaticDatabricksTokenProvider("")
-        service = ChatService(self.config, self.store, self.bridge, provider, lambda token: CatalogService(self.catalog_client), self.llm, self.publisher)
-        with self.assertRaises(AuthError):
-            service.run_turn(dash.id, "alice", "hi", {"X-Forwarded-User": "alice"})
-        # JSON fallback for endpoints without native tool-calling.
-        dash2 = self.service.create_dashboard("alice", "Fallback")
+    def test_json_tool_fallback(self):
+        dash = self.service.create_dashboard("alice", "Fallback", "local")
         self.responses = [
             LlmResponse(content='```json\n{"tool": "list_catalogs", "arguments": {}}\n```'),
             LlmResponse(content="Done."),
         ]
-        result = self.service.run_turn(dash2.id, "alice", "list", {"X-Forwarded-User": "alice"})
+        result = self.service.run_turn(dash.id, "alice", "list", {"X-Forwarded-User": "alice"})
         self.assertEqual(result.reply, "Done.")
         self.assertEqual(result.traces[0].tool_name, "list_catalogs")
 
     def test_preview_document_embeds_referenced_tables_and_is_bounded(self):
-        dash = self.service.create_dashboard("alice", "Preview")
+        dash = self.service.create_dashboard("alice", "Preview", "local")
         # Starter draft has no models: export with no tables (embedded runtime only).
-        starter = self.service.preview_document(dash, "viewer-token")
+        starter = self.service.preview_document(dash)
         self.assertTrue(starter["ok"])
         self.assertEqual(self.bridge.export_calls[-1]["tables"], [])
         self.assertEqual(self.bridge.export_calls[-1]["max_rows"], PREVIEW_MAX_ROWS)
-        self.assertEqual(self.bridge.export_calls[-1]["credentials"], {"DATABRICKS_TOKEN": "viewer-token"})
+        self.assertEqual(self.bridge.export_calls[-1]["credentials"], {})
 
         # SQL references + pinned tables are deduplicated and passed to the exporter.
         dash.working_qmd = """---
@@ -424,7 +491,7 @@ VISUALISE id AS x DRAW point
 """
         dash.pinned_tables = ["main.retail.orders", "analytics.mart.sales"]
         calls_before = len(self.bridge.export_calls)
-        built = self.service.preview_document(dash, "viewer-token", max_rows=250)
+        built = self.service.preview_document(dash, max_rows=250)
         self.assertTrue(built["ok"])
         self.assertEqual(len(self.bridge.export_calls), calls_before + 1)
         call = self.bridge.export_calls[-1]
@@ -443,7 +510,7 @@ models:
     sql: "SELECT * FROM orders"
 ---
 """
-        missing = self.service.preview_document(dash, "viewer-token")
+        missing = self.service.preview_document(dash)
         self.assertFalse(missing["ok"])
         self.assertIn("load the table context", missing["error"])
 
@@ -460,6 +527,112 @@ models:
                 "cat.sch.comment",
             ],
         )
+
+
+class SqlAxisTests(unittest.TestCase):
+    def test_sql_app_store_roundtrip_versions_and_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_url = f"sqlite:///{tmp}/app.sqlite"
+            store = SqlAppStore(db_url, f"{tmp}/files")
+            store.ensure_ready()
+            dash = store.create_dashboard("alice", "Sales Overview!", "qmd-1", "local")
+            self.assertEqual(dash.files_path, f"{tmp}/files/dashboards/alice/sales-overview")
+            self.assertEqual(dash.data_source, "local")
+            self.assertTrue(Path(dash.files_path).is_dir())
+            self.assertEqual([d.id for d in store.list_dashboards("alice")], [dash.id])
+            self.assertEqual(store.list_dashboards("bob"), [])
+            store.update_editors(dash.id, "alice", ["bob", "bob", "alice"])
+            self.assertEqual(store.get_dashboard(dash.id, "bob").editors, ["bob"])
+            dash.working_qmd = "qmd-2"
+            dash.pinned_tables = ["main.main.orders"]
+            store.update_dashboard(dash, "bob")
+            version = store.save_version(dash.id, "bob", "qmd-3")
+            self.assertEqual(store.get_dashboard(dash.id, "alice").current_version, version)
+            self.assertEqual(store.get_version(dash.id, version, "alice"), "qmd-3")
+            self.assertEqual((Path(dash.files_path) / "versions" / version / "dashboard.qmd").read_text(), "qmd-3")
+            now = "2026-01-01T00:00:00.000Z"
+            store.append_messages([
+                ChatMessage(id="m1", dashboard_id=dash.id, created_at=now, user="alice", role="user", content="hello"),
+                ChatMessage(id="m2", dashboard_id=dash.id, created_at=now, user="alice", role="assistant", content="hi"),
+            ])
+            self.assertEqual([m.content for m in store.list_messages(dash.id, "bob")], ["hello", "hi"])
+            self.assertEqual([m.content for m in store.list_messages(dash.id, "bob", limit=1)], ["hi"])
+            store.clear_messages(dash.id, "alice")
+            self.assertEqual(store.list_messages(dash.id, "alice"), [])
+            with self.assertRaises(PermissionError_):
+                store.delete_dashboard(dash.id, "bob")
+            store.delete_dashboard(dash.id, "alice")
+            self.assertEqual(store.list_dashboards("alice"), [])
+            self.assertFalse(Path(dash.files_path).exists())
+            # A new instance sees the persisted schema.
+            again = SqlAppStore(db_url, f"{tmp}/files")
+            again.ensure_ready()
+            self.assertEqual(again.list_dashboards("alice"), [])
+
+    def test_sqlalchemy_catalog_sqlite_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.sqlite"
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, region TEXT NOT NULL, revenue REAL)")
+            con.execute("INSERT INTO orders VALUES (1, 'North', 10.5)")
+            con.commit(); con.close()
+            client = SqlAlchemyCatalogClient(f"sqlite:///{path}")
+            try:
+                self.assertEqual(client.list_catalogs(), ["main"])
+                self.assertEqual(client.list_schemas("main"), ["main"])
+                self.assertEqual(client.list_tables("main", "main"), ["orders"])
+                compact = client.describe_table("main.orders", detailed=False)
+                self.assertEqual(compact["catalog"], "main")
+                self.assertEqual(compact["schema"], "main")
+                self.assertEqual(compact["table"], "orders")
+                self.assertEqual([c["name"] for c in compact["columns"]], ["order_id", "region", "revenue"])
+                detailed = client.describe_table("main.main.orders", detailed=True)
+                self.assertEqual(detailed["full_name"], "main.main.orders")
+                self.assertIn("nullable", detailed["columns"][0])
+            finally:
+                client.close()
+
+    def test_source_credentials_and_dialects(self):
+        from q2dash_chat.config import DataSourceConfig
+        source = DataSourceConfig("pg", "postgresql://user:${DB_PASSWORD}@host/db", "env")
+        creds = source_credentials(source, environ={"DB_PASSWORD": "s3cret"})
+        self.assertEqual(creds, {"DB_PASSWORD": "s3cret"})
+        self.assertEqual(expanded_sqlalchemy_url(source, environ={"DB_PASSWORD": "s3cret"}), "postgresql://user:s3cret@host/db")
+        with self.assertRaises(ConfigError):
+            source_credentials(source, environ={})
+        self.assertEqual(source_dialect(source), "postgres")
+        self.assertEqual(source_dialect(DataSourceConfig("sq", "sqlite:////tmp/a.sqlite", "env")), "sqlite")
+        viewer = DataSourceConfig("dbx", "databricks://token:${DATABRICKS_TOKEN}@host/x", "connect_databricks_viewer")
+        self.assertEqual(source_credentials(viewer, viewer_token="tok"), {"DATABRICKS_TOKEN": "tok"})
+        with self.assertRaises(AuthError):
+            source_credentials(viewer)
+
+    def test_openai_compatible_llm_provider(self):
+        config = make_config({
+            "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
+            "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_APP_DB_URL": "sqlite:///app.db",
+            "Q2DASH_APP_FILES_DIR": "/tmp/f", "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1",
+            "Q2DASH_LLM_MODEL": "openai/test", "Q2DASH_LLM_API_KEY": "sk-test",
+            "Q2DASH_LLM_HEADERS_JSON": '{"X-Title": "q2dash-chat"}',
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+        })
+        captured = {}
+        def transport(request):
+            captured["url"] = request.full_url
+            captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+            captured["body"] = json.loads(request.data.decode())
+            return json.dumps({"choices": [{"message": {"content": "ok", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "list_catalogs", "arguments": "{}"}}
+            ]}}]}).encode()
+        provider = make_llm_provider(config, transport=transport)
+        response = provider.complete([{"role": "user", "content": "hi"}], [{"type": "function", "function": {"name": "list_catalogs"}}], user="alice", app_name="q2dash-chat", databricks_token="", request_id="r1")
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(captured["headers"]["authorization"], "Bearer sk-test")
+        self.assertEqual(captured["headers"]["x-title"], "q2dash-chat")
+        self.assertNotIn("databricks-ai-gateway-request-tags", captured["headers"])
+        self.assertEqual(captured["body"]["model"], "openai/test")
+        self.assertEqual(captured["body"]["tools"][0]["type"], "function")
+        self.assertEqual(response.tool_calls[0].name, "list_catalogs")
 
 
 class FakePermission:

@@ -22,8 +22,8 @@ def _validate_part(part: str, label: str) -> str:
 
 def validate_full_name(full_name: str) -> str:
     parts = [p for p in full_name.strip().split(".")]
-    if len(parts) != 3:
-        raise CatalogError("table names must be fully qualified as catalog.schema.table")
+    if len(parts) not in (2, 3):
+        raise CatalogError("table names must be qualified as catalog.schema.table (or schema.table where supported)")
     return ".".join(_validate_part(part, "table") for part in parts)
 
 

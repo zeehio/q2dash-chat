@@ -17,10 +17,11 @@ class Dashboard:
     slug: str
     owner: str
     editors: list[str] = field(default_factory=list)
-    volume_path: str = ""
+    files_path: str = ""
     current_version: str | None = None
     working_qmd: str = ""
     pinned_tables: list[str] = field(default_factory=list)
+    data_source: str = ""
     connect_content_guid: str | None = None
     connect_content_url: str | None = None
     publish_status: str = "draft"

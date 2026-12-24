@@ -4,18 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "q2dash-chat"
-version = "0.1.0"
-description = "Chat-based q2dash dashboard authoring for Posit Connect"
+version = "0.2.0"
+description = "Chat-based q2dash dashboard authoring with configurable storage, sources, LLM and publishing"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
   "shiny>=1.0",
-  "q2dash",
-  "posit-sdk",
-  "databricks-sdk",
-  "rsconnect-python",
+  "q2dash==0.1.4",
+  "sqlalchemy>=2.0",
+  "sqlglot>=25",
 ]
+
+[project.optional-dependencies]
+databricks = ["databricks-sdk"]
+connect = ["posit-sdk", "rsconnect-python", "databricks-sdk"]
+all = ["databricks-sdk", "posit-sdk", "rsconnect-python"]
 
 [tool.setuptools.packages.find]
 include = ["q2dash_chat*"]

@@ -34,6 +34,15 @@ class Publisher(Protocol):
     ) -> PublishedContent: ...
 
 
+class NoPublisher:
+    """Publisher used when publication is handled outside the app."""
+
+    def publish(self, dashboard: Dashboard, bundle_dir: str, *, headers=None, session_token=None) -> PublishedContent:
+        raise PublisherError(
+            "publishing requires Q2DASH_PUBLISHER=connect; with Q2DASH_PUBLISHER=none use Export Shiny bundle instead"
+        )
+
+
 class LocalBundlePublisher:
     """Development publisher: copies the bundle to a local exports directory."""
 

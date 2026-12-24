@@ -7,16 +7,18 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from .auth import DatabricksTokenProvider
 from .bridge import Q2DashBridge
 from .catalog import CatalogError, CatalogService
-from .config import Config
+from .config import Config, ConfigError, DataSourceConfig
 from .identity import AuthError, current_user
 from .llm import LlmProvider, LlmResponse, ToolCall
 from .models import ChatMessage, Dashboard, utc_now
 from .publisher import Publisher, PublisherError
+from .sources import source_credentials, source_dialect
 from .storage import PermissionError_, StoreError, WorkspaceStore
 
 TOOL_RESULT_LIMIT = 12000
@@ -149,13 +151,15 @@ class ToolRuntime:
         service: "ChatService",
         dashboard: Dashboard,
         user: str,
-        databricks_token: str,
+        source: DataSourceConfig,
+        credentials: dict[str, str],
         catalog: CatalogService,
     ) -> None:
         self.service = service
         self.dashboard = dashboard
         self.user = user
-        self.databricks_token = databricks_token
+        self.source = source
+        self.credentials = credentials
         self.catalog = catalog
         self.traces: list[dict[str, Any]] = []
 
@@ -222,9 +226,9 @@ class ToolRuntime:
             info = self.service.bridge.inspect(source, self.service.work_base())
             return {"ok": True, "inspect": info}
         if name == "q2dash_validate":
-            credentials = {"DATABRICKS_TOKEN": self.databricks_token}
-            result = self.service.bridge.validate_live(self.dashboard.working_qmd, self.service.work_base(), credentials)
-            return result
+            return self.service.bridge.validate_live(
+                self.dashboard.working_qmd, self.service.work_base(), dict(self.credentials)
+            )
         raise ValueError(f"unknown tool {name!r}")
 
 
@@ -240,7 +244,7 @@ class ChatService:
         store: WorkspaceStore,
         bridge: Q2DashBridge,
         token_provider: DatabricksTokenProvider,
-        catalog_factory: Callable[[str], CatalogService],
+        catalog_factory: Callable[[DataSourceConfig, str], CatalogService],
         llm: LlmProvider,
         publisher: Publisher,
     ) -> None:
@@ -254,7 +258,7 @@ class ChatService:
         self._skill: str | None = None
 
     def work_base(self) -> str:
-        return self.config.local_root or tempfile.gettempdir()
+        return tempfile.gettempdir()
 
     def skill(self) -> str:
         if self._skill is None:
@@ -267,10 +271,25 @@ class ChatService:
     def list_dashboards(self, user: str) -> list[Dashboard]:
         return self.store.list_dashboards(user)
 
-    def create_dashboard(self, user: str, name: str) -> Dashboard:
+    def _source_for(self, dashboard: Dashboard) -> DataSourceConfig:
+        try:
+            return self.config.source(dashboard.data_source)
+        except ConfigError as exc:
+            raise ConfigError(f"dashboard {dashboard.name!r}: {exc}") from exc
+
+    def _needs_viewer_token(self, source: DataSourceConfig) -> bool:
+        return source.is_databricks_viewer or self.config.llm_provider == "databricks"
+
+    def _viewer_token(self, source: DataSourceConfig, headers: dict[str, str] | None, session_token: str | None) -> str | None:
+        if not self._needs_viewer_token(source):
+            return None
+        return self.token_provider.token(headers, session_token)
+
+    def create_dashboard(self, user: str, name: str, data_source: str) -> Dashboard:
         self.ensure_ready()
-        qmd = starter_qmd(name, self.config.databricks_source_uri)
-        dashboard = self.store.create_dashboard(user, name, qmd)
+        source = self.config.source(data_source)
+        qmd = starter_qmd(name, source.reader)
+        dashboard = self.store.create_dashboard(user, name, qmd, data_source)
         info = self.bridge.inspect(qmd, self.work_base())
         if info.get("parse_ok"):
             dashboard.working_qmd = qmd
@@ -309,22 +328,34 @@ class ChatService:
     ) -> Dashboard:
         dashboard, _version = self.save_dashboard(dashboard_id, user)
         with tempfile.TemporaryDirectory(prefix="q2dash-bundle-") as bundle_dir:
-            requirements = "shiny\nq2dash\nposit-sdk\ndatabricks-sdk\nrsconnect-python\n"
             built = self.bridge.bundle_python(
-                dashboard.working_qmd, self.work_base(), bundle_dir, None, requirements
+                dashboard.working_qmd, self.work_base(), bundle_dir, None, self.config.export_requirements
             )
             if not built.get("ok"):
                 raise PublisherError(built.get("error", "could not build Shiny bundle"))
             published = self.publisher.publish(dashboard, bundle_dir, headers=headers, session_token=session_token)
-        try:
-            return self.store.set_publish(dashboard_id, user, published.guid, published.url, "published")
-        except Exception:
-            raise
+        return self.store.set_publish(dashboard_id, user, published.guid, published.url, "published")
+
+    def export_bundle(self, dashboard_id: str, user: str) -> tuple[Dashboard, str]:
+        """Save and write a Shiny bundle to Q2DASH_EXPORT_DIR without publishing."""
+        if not self.config.export_dir:
+            raise PublisherError("Q2DASH_EXPORT_DIR is not configured; set it to enable bundle export")
+        dashboard, version = self.save_dashboard(dashboard_id, user)
+        root = Path(self.config.export_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / f"{dashboard.slug}-{version}"
+        built = self.bridge.bundle_python(
+            dashboard.working_qmd, self.work_base(), str(target), None, self.config.export_requirements
+        )
+        if not built.get("ok"):
+            raise PublisherError(built.get("error", "could not build Shiny bundle"))
+        return dashboard, str(target)
 
     def preview_document(
         self,
         dashboard: Dashboard,
-        databricks_token: str,
+        headers: dict[str, str] | None = None,
+        session_token: str | None = None,
         max_rows: int = PREVIEW_MAX_ROWS,
     ) -> dict[str, Any]:
         """Export a bounded self-contained interactive HTML preview.
@@ -332,9 +363,20 @@ class ChatService:
         The preview embeds only tables referenced by the dashboard (pinned or
         fully qualified in SQL) and caps rows per table so a warehouse-backed
         dashboard can be explored interactively without shipping full tables
-        to the browser. The published Shiny bundle still uses live credentials.
+        to the browser. The exported Shiny bundle still uses live credentials.
         """
+        source = self._source_for(dashboard)
+        viewer_token = self._viewer_token(source, headers, session_token)
+        credentials = source_credentials(source, viewer_token)
         tables = referenced_tables(dashboard.working_qmd, dashboard.pinned_tables)
+        if source_dialect(source) == "sqlite":
+            normalized = []
+            for table in tables:
+                parts = table.split(".")
+                if len(parts) == 3 and parts[0].lower() == "main" and parts[1].lower() == "main":
+                    table = f"main.{parts[2]}"
+                normalized.append(table)
+            tables = normalized
         if not tables and ("{{models." in dashboard.working_qmd or "models:" in dashboard.working_qmd):
             return {
                 "ok": False,
@@ -343,12 +385,12 @@ class ChatService:
         return self.bridge.export_html(
             dashboard.working_qmd,
             self.work_base(),
-            {"DATABRICKS_TOKEN": databricks_token},
+            credentials,
             tables=tables,
             max_rows=max_rows,
         )
 
-    def _system_prompt(self, dashboard: Dashboard, catalog: CatalogService) -> str:
+    def _system_prompt(self, dashboard: Dashboard, catalog: CatalogService, source: DataSourceConfig) -> str:
         directory: list[dict[str, Any]] = []
         try:
             directory = catalog.directory_summary()
@@ -364,8 +406,9 @@ class ChatService:
         directory_text = json.dumps(directory, ensure_ascii=False)
         return "\n\n".join(
             [
-                "You are q2dash-chat, a Databricks dashboard authoring assistant for Posit Connect.",
-                "Follow the q2dash authoring Skill below. Inspect metadata before writing SQL; use fully qualified catalog.schema.table names. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Save and Publish are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
+                "You are q2dash-chat, a dashboard authoring assistant.",
+                f"Dashboard data source: {source.name} (SQL dialect: {source_dialect(source)}). Inspect metadata before writing SQL. For SQLite, metadata tools use catalog/schema `main` (and describe_table accepts main.main.table or main.table), but SQL should reference tables as bare names or main.table (not main.main.table). For catalog databases use catalog.schema.table.",
+                "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
                 "## q2dash Skill\n" + self.skill(),
                 "## Accessible catalogs and schemas (directory cache; use tools for tables)\n" + directory_text,
                 "## Pinned tables (compact schema context)\n" + pinned,
@@ -409,16 +452,18 @@ class ChatService:
         dashboard = self.store.get_dashboard(dashboard_id, user)
         if not dashboard.can_edit(user):
             raise PermissionError_("not allowed to edit dashboard")
-        databricks_token = self.token_provider.token(headers, session_token)
-        catalog = self.catalog_factory(databricks_token)
+        source = self._source_for(dashboard)
+        databricks_token = self._viewer_token(source, headers, session_token)
+        credentials = source_credentials(source, databricks_token)
+        catalog = self.catalog_factory(source, databricks_token or "")
         request_id = request_id or uuid.uuid4().hex
         history = self.store.list_messages(dashboard_id, user, limit=self.config.history_limit)
-        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt(dashboard, catalog)}]
+        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt(dashboard, catalog, source)}]
         for message in history:
             if message.role in ("user", "assistant") and message.content:
                 llm_messages.append({"role": message.role, "content": message.content})
         llm_messages.append({"role": "user", "content": text})
-        runtime = ToolRuntime(self, dashboard, user, databricks_token, catalog)
+        runtime = ToolRuntime(self, dashboard, user, source, credentials, catalog)
         schemas = tool_schemas()
         reply = ""
         for _ in range(max(1, self.config.max_tool_rounds)):
@@ -427,7 +472,7 @@ class ChatService:
                 schemas,
                 user=user,
                 app_name=self.config.app_name,
-                databricks_token=databricks_token,
+                databricks_token=databricks_token or "",
                 request_id=request_id,
             )
             calls = list(response.tool_calls)

@@ -9,16 +9,16 @@ from typing import Any, Callable
 
 from shiny import App, reactive, render, ui
 
-from .auth import AuthError, ConnectDatabricksTokenProvider, StaticDatabricksTokenProvider, VisitorConnectClientProvider
+from .auth import AuthError, ConnectDatabricksTokenProvider, VisitorConnectClientProvider
 from .bridge import NativeQ2DashBridge, Q2DashBridgeError
-from .catalog import CatalogService
 from .config import Config, ConfigError, load_config
-from .databricks import SdkCatalogClient, SdkSqlClient, SdkVolumeClient
-from .identity import IdentityError, current_user
-from .llm import DatabricksLlmGateway
-from .publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
+from .databricks import SdkSqlClient, SdkVolumeClient
+from .identity import IdentityError, resolve_user
+from .llm import make_llm_provider
+from .publisher import ConnectPublisher, NoPublisher, PublisherError
 from .service import ChatService
-from .storage import DatabricksStore, LocalStore, StoreError
+from .sources import make_catalog_service
+from .storage import DatabricksStore, SqlAppStore, StoreError
 
 APP_CSS = """
 body{font-family:system-ui,-apple-system,sans-serif;background:#f3f6f9;color:#17212b;margin:0}
@@ -44,27 +44,31 @@ def _headers(session: Any) -> dict[str, str]:
 
 
 def default_service_factory(config: Config, headers: dict[str, str]) -> ChatService:
-    """Build viewer-scoped services; raises AuthError/ConfigError early."""
+    """Build services for the configured axes; raises AuthError/ConfigError early."""
     token_provider = ConnectDatabricksTokenProvider(config)
-    token = token_provider.token(headers)
-    if config.local_root:
-        store = LocalStore(config.local_root)
-        publisher = LocalBundlePublisher(Path(config.local_root) / "exports")
+    if config.app_backend == "sql":
+        store = SqlAppStore(
+            config.app_db_url or "",
+            config.app_files_dir or "",
+            config.dashboards_table,
+            config.chat_messages_table,
+        )
     else:
-        sql = SdkSqlClient(config, token)
-        volumes = SdkVolumeClient(config, token)
-        store = DatabricksStore(config, sql, volumes)
-        store.ensure_ready()
-        publisher = ConnectPublisher(config, VisitorConnectClientProvider(config))
-    bridge = NativeQ2DashBridge()
-    llm = DatabricksLlmGateway(config)
+        token = token_provider.token(headers)
+        store = DatabricksStore(config, SdkSqlClient(config, token), SdkVolumeClient(config, token))
+    store.ensure_ready()
+    publisher = (
+        ConnectPublisher(config, VisitorConnectClientProvider(config))
+        if config.publisher_mode == "connect"
+        else NoPublisher()
+    )
     return ChatService(
         config,
         store,
-        bridge,
-        StaticDatabricksTokenProvider(token),
-        lambda viewer_token: CatalogService(SdkCatalogClient(config, viewer_token)),
-        llm,
+        NativeQ2DashBridge(),
+        token_provider,
+        lambda source, token: make_catalog_service(config, source, token or None),
+        make_llm_provider(config),
         publisher,
     )
 
@@ -99,15 +103,30 @@ def create_app(
     factory = service_factory or default_service_factory
 
     def sidebar():
-        return ui.sidebar(
-            ui.input_select("dashboard", "Dashboard", choices={}),
-            ui.input_text("new_name", None, placeholder="New dashboard name"),
-            ui.layout_columns(
-                ui.input_action_button("create", "Create", class_="btn-primary"),
-                ui.input_action_button("save", "Save"),
-                ui.input_action_button("publish", "Publish"),
-                col_widths=[4, 4, 4],
-            ),
+        controls = [ui.input_select("dashboard", "Dashboard", choices={})]
+        if cfg is not None and len(cfg.data_sources) > 1:
+            controls.append(ui.input_select("data_source", "Data source", choices=list(cfg.data_sources)))
+        controls.append(ui.input_text("new_name", None, placeholder="New dashboard name"))
+        action_buttons = [
+            ui.input_action_button("create", "Create", class_="btn-primary"),
+            ui.input_action_button("save", "Save"),
+        ]
+        export_note = None
+        if cfg is not None:
+            if cfg.publisher_mode == "connect":
+                action_buttons.append(ui.input_action_button("publish", "Publish"))
+            else:
+                action_buttons.append(
+                    ui.input_action_button("export_bundle", "Export bundle", disabled=not bool(cfg.export_dir))
+                )
+                if not cfg.export_dir:
+                    export_note = ui.tags.small(
+                        "Set Q2DASH_EXPORT_DIR to enable bundle export.", style="color:#5c6b7a;display:block;margin-bottom:6px"
+                    )
+        controls.append(ui.tags.div(*action_buttons, style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"))
+        if export_note is not None:
+            controls.append(export_note)
+        controls.extend([
             ui.hr(),
             ui.input_text("editor", None, placeholder="Connect username to add/remove"),
             ui.layout_columns(
@@ -119,8 +138,8 @@ def create_app(
             ui.input_action_button("delete_dashboard", "Delete dashboard", class_="btn-danger"),
             ui.output_ui("dashboard_info"),
             ui.output_ui("status"),
-            width=320,
-        )
+        ])
+        return ui.sidebar(*controls, width=320)
 
     ui_page = ui.page_sidebar(
         sidebar(),
@@ -153,7 +172,7 @@ def create_app(
         def current_user_name() -> str:
             if cfg is None:
                 raise ConfigError(config_error or "configuration is missing")
-            return current_user(_headers(session), user_header=cfg.user_header, dev_user=cfg.dev_user)
+            return resolve_user(_headers(session), cfg)
 
         def fail(exc: Exception):
             kind = "Permission" if "permission" in str(exc).lower() or "cannot access" in str(exc).lower() else "Error"
@@ -182,7 +201,8 @@ def create_app(
                 name = (input.new_name() or "").strip()
                 if not name:
                     raise ValueError("enter a dashboard name first")
-                dash = service.create_dashboard(user, name)
+                source_name = input.data_source() if len(cfg.data_sources) > 1 else next(iter(cfg.data_sources))
+                dash = service.create_dashboard(user, name, source_name)
                 state.set({**state.get(), "current": dash, "messages": [], "error": "", "status": f"Created {name}"})
                 refresh_dashboards(dash.id)
             except Exception as exc:
@@ -249,6 +269,20 @@ def create_app(
                 token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
                 published = service.publish_dashboard(dash.id, user, headers, token)
                 state.set({**state.get(), "current": published, "error": "", "status": f"Published: {published.connect_content_url}"})
+            except Exception as exc:
+                fail(exc)
+
+        @reactive.effect
+        @reactive.event(input.export_bundle)
+        def _export_bundle():
+            try:
+                service = get_service()
+                user = current_user_name()
+                dash = state.get()["current"]
+                if dash is None:
+                    raise ValueError("no dashboard selected")
+                exported, path = service.export_bundle(dash.id, user)
+                state.set({**state.get(), "current": exported, "error": "", "status": f"Exported bundle: {path}"})
             except Exception as exc:
                 fail(exc)
 
@@ -335,7 +369,7 @@ def create_app(
             return ui.div(
                 ui.tags.strong(dash.name),
                 ui.tags.br(),
-                ui.tags.small(f"Owner: {dash.owner} · Editors: {editors} · Version: {dash.current_version or 'unsaved'}"),
+                ui.tags.small(f"Source: {dash.data_source} · Owner: {dash.owner} · Editors: {editors} · Version: {dash.current_version or 'unsaved'}"),
                 ui.tags.br(),
                 ui.tags.small(dash.publish_status if dash.publish_status else "draft"),
             )
@@ -354,14 +388,15 @@ def create_app(
                 return ui.p("No dashboard to preview.", style="color:#5c6b7a")
             try:
                 service = get_service()
-                token = service.token_provider.token(_headers(session))
+                headers = _headers(session)
+                session_token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
                 key = (
                     dash.id,
                     hashlib.sha256(dash.working_qmd.encode("utf-8")).hexdigest(),
-                    hashlib.sha256(token.encode("utf-8")).hexdigest()[:16],
+                    hashlib.sha256((session_token or "").encode("utf-8")).hexdigest()[:16],
                 )
                 if preview_cache["key"] != key:
-                    built = service.preview_document(dash, token)
+                    built = service.preview_document(dash, headers, session_token)
                     if not built.get("ok"):
                         msg = built.get("error") or built.get("text") or "preview unavailable"
                         preview_cache.update(key=key, html=None, error=str(msg)[:2000])

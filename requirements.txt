@@ -1,5 +1,7 @@
 shiny>=1.0
-q2dash==0.1.1
+q2dash==0.1.4
+sqlalchemy>=2.0
+sqlglot>=25
 posit-sdk
 databricks-sdk
 rsconnect-python

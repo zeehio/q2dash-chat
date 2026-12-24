@@ -38,8 +38,8 @@ class ConnectDatabricksTokenProvider:
         self.config = config
 
     def token(self, headers: dict[str, str] | None, session_token: str | None = None) -> str:
-        if not self.config.is_connect and self.config.dev_databricks_token:
-            return self.config.dev_databricks_token
+        if self.config.auth_mode != "connect":
+            raise AuthError("Databricks viewer credentials require Q2DASH_AUTH=connect")
         token = session_token or user_session_token(headers)
         if not token:
             raise AuthError(
@@ -72,14 +72,10 @@ class VisitorConnectClientProvider:
         self.config = config
 
     def client(self, headers: dict[str, str] | None, session_token: str | None = None) -> Any:
+        if self.config.auth_mode != "connect":
+            raise AuthError("Connect publishing requires Q2DASH_AUTH=connect")
         token = session_token or user_session_token(headers)
         if not token:
-            if not self.config.is_connect and self.config.dev_connect_api_key:
-                try:
-                    from posit import connect  # type: ignore
-                except ImportError as exc:
-                    raise AuthError("the `posit-sdk` Python package is required for Connect publishing") from exc
-                return connect.Client(server=self.config.connect_server, api_key=self.config.dev_connect_api_key)
             raise AuthError(
                 "missing Posit-Connect-User-Session-Token; publishing requires the Connect API "
                 "Visitor API Key integration on an interactive Connect app"

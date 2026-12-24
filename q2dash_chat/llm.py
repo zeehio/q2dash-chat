@@ -120,6 +120,89 @@ class DatabricksLlmGateway:
         return LlmResponse(content=str(content), tool_calls=calls, raw=raw)
 
 
+class OpenAiCompatibleLlmProvider:
+    """Generic OpenAI-compatible chat completions provider (OpenRouter/OpenAI/Ollama/vLLM)."""
+
+    def __init__(self, config: Config, transport: Callable[[urllib.request.Request], bytes] | None = None) -> None:
+        self.config = config
+        self._transport = transport or self._default_transport
+
+    @staticmethod
+    def _default_transport(request: urllib.request.Request) -> bytes:
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:  # nosec - configured endpoint URL
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise AuthError(f"LLM endpoint returned HTTP {exc.code}: {detail[:500]}") from exc
+        except urllib.error.URLError as exc:
+            raise AuthError(f"LLM endpoint is unreachable: {exc.reason}") from exc
+
+    def url(self) -> str:
+        base = str(self.config.llm_base_url or "").rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base
+        return base + "/chat/completions"
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        user: str,
+        app_name: str,
+        databricks_token: str = "",
+        request_id: str,
+    ) -> LlmResponse:
+        payload: dict[str, Any] = {
+            "model": self.config.llm_model,
+            "messages": messages,
+            "max_tokens": self.config.llm_max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.config.llm_api_key}",
+            "X-Request-Id": request_id,
+        }
+        headers.update(self.config.llm_headers)
+        request = urllib.request.Request(
+            self.url(),
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        raw = json.loads(self._transport(request).decode("utf-8"))
+        choices = raw.get("choices") or []
+        if not choices:
+            raise RuntimeError("LLM endpoint returned no choices")
+        message = choices[0].get("message") or {}
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        calls: list[ToolCall] = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            calls.append(
+                ToolCall(
+                    id=str(call.get("id") or f"call_{len(calls)}"),
+                    name=str(function.get("name") or ""),
+                    arguments=str(function.get("arguments") or "{}"),
+                )
+            )
+        return LlmResponse(content=str(content), tool_calls=calls, raw=raw)
+
+
+def make_llm_provider(config: Config, transport: Callable[[urllib.request.Request], bytes] | None = None) -> LlmProvider:
+    if config.llm_provider == "databricks":
+        return DatabricksLlmGateway(config, transport=transport)
+    if config.llm_provider == "openai_compatible":
+        return OpenAiCompatibleLlmProvider(config, transport=transport)
+    raise ValueError(f"unknown LLM provider {config.llm_provider!r}")
+
+
 class ScriptedLlmProvider:
     """Deterministic provider for tests/local development."""
 

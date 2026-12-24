@@ -1,11 +1,14 @@
-"""Environment configuration for q2dash-chat."""
+"""Explicit, axis-based configuration for q2dash-chat (no hidden defaults)."""
 from __future__ import annotations
 
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.1.4\n"
 
 
 class ConfigError(ValueError):
@@ -19,26 +22,72 @@ def _ident(name: str, value: str) -> str:
     return value
 
 
+def _choice(name: str, value: str | None, choices: tuple[str, ...]) -> str:
+    if not value or value not in choices:
+        raise ConfigError(f"{name} is required and must be one of {', '.join(choices)} (got {value!r})")
+    return value
+
+
+@dataclass(frozen=True)
+class DataSourceConfig:
+    name: str
+    reader: str
+    auth: str  # "env" | "connect_databricks_viewer"
+    sqlalchemy_url: str | None = None
+
+    @property
+    def credentials_need_env(self) -> bool:
+        if self.auth == "connect_databricks_viewer":
+            return False
+        text = f"{self.reader}\n{self.sqlalchemy_url or ''}"
+        return bool(_PLACEHOLDER.search(text))
+
+    @property
+    def is_databricks_viewer(self) -> bool:
+        return self.auth == "connect_databricks_viewer"
+
+
 @dataclass(frozen=True)
 class Config:
-    catalog: str
-    schema: str
-    volume: str
-    dashboards_table: str
-    chat_messages_table: str
-    llm_endpoint: str
-    app_name: str
-    user_header: str
-    databricks_host: str
-    databricks_warehouse_id: str | None
-    databricks_source_uri: str
+    # Independent configuration axes
+    auth_mode: str
+    publisher_mode: str
+    app_backend: str
+    llm_provider: str
+    data_sources: dict[str, DataSourceConfig] = field(default_factory=dict)
+
+    # App backend (sql: app database + files folder; databricks: UC tables + volume)
+    app_db_url: str | None = None
+    app_files_dir: str | None = None
+    catalog: str | None = None
+    schema: str | None = None
+    volume: str | None = None
+    dashboards_table: str = "dashboards"
+    chat_messages_table: str = "chat_messages"
+
+    # Identity / Connect
+    user_header: str | None = None
+    local_user: str = "local"
     connect_audience: str | None = None
     databricks_audience: str | None = None
     connect_server: str | None = None
-    local_root: str | None = None
-    dev_user: str | None = None
-    dev_databricks_token: str | None = None
-    dev_connect_api_key: str | None = None
+
+    # Databricks (only required by the axes that use it)
+    databricks_host: str | None = None
+    databricks_warehouse_id: str | None = None
+    llm_endpoint: str | None = None
+
+    # LLM
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_api_key: str | None = None
+    llm_headers: dict[str, str] = field(default_factory=dict)
+
+    # Export bundle
+    export_dir: str | None = None
+    export_requirements: str = DEFAULT_EXPORT_REQUIREMENTS
+
+    app_name: str = "q2dash-chat"
     llm_max_tokens: int = 4096
     max_tool_rounds: int = 8
     history_limit: int = 40
@@ -56,71 +105,182 @@ class Config:
         return f"/Volumes/{self.catalog}/{self.schema}/{self.volume}/q2dash"
 
     @property
-    def is_connect(self) -> bool:
-        return os.environ.get("POSIT_PRODUCT") == "CONNECT"
+    def needs_databricks(self) -> bool:
+        return (
+            self.app_backend == "databricks"
+            or self.llm_provider == "databricks"
+            or any(source.is_databricks_viewer for source in self.data_sources.values())
+        )
 
-    @property
-    def is_local_dev(self) -> bool:
-        return self.local_root is not None
+    def source(self, name: str) -> DataSourceConfig:
+        try:
+            return self.data_sources[name]
+        except KeyError as exc:
+            raise ConfigError(
+                f"unknown data source {name!r}; configured sources: {', '.join(self.data_sources) or '(none)'}"
+            ) from exc
 
 
-def _env(name: str, default: str | None = None) -> str | None:
-    value = os.environ.get(name)
-    if value is None or not value.strip():
-        return default
-    return value.strip()
+def _parse_data_sources(raw: str | None) -> dict[str, DataSourceConfig]:
+    if not raw:
+        raise ConfigError("Q2DASH_DATA_SOURCES is required (JSON map of name -> {reader, auth[, sqlalchemy_url]})")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Q2DASH_DATA_SOURCES must be valid JSON: {exc}") from exc
+    if not isinstance(data, dict) or not data:
+        raise ConfigError("Q2DASH_DATA_SOURCES must be a non-empty JSON object")
+    sources: dict[str, DataSourceConfig] = {}
+    for name, entry in data.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("Q2DASH_DATA_SOURCES names must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise ConfigError(f"data source {name!r} must be an object with reader and auth")
+        reader = str(entry.get("reader") or "").strip()
+        auth = str(entry.get("auth") or "").strip()
+        if not reader:
+            raise ConfigError(f"data source {name!r} requires a non-empty reader URI")
+        if auth not in ("env", "connect_databricks_viewer"):
+            raise ConfigError(
+                f"data source {name!r} auth must be 'env' or 'connect_databricks_viewer' (got {auth!r})"
+            )
+        sqlalchemy_url = str(entry.get("sqlalchemy_url") or "").strip() or None
+        sources[name] = DataSourceConfig(name=name, reader=reader, auth=auth, sqlalchemy_url=sqlalchemy_url)
+    return sources
 
 
 def load_config(env: dict[str, str] | None = None) -> Config:
     source = os.environ if env is None else env
-    get = lambda name, default=None: (source.get(name) or "").strip() or default
-    def required(name: str) -> str:
-        value = get(name)
-        if not value:
-            raise ConfigError(f"{name} is required (q2dash-chat does not assume catalog/schema/volume names)")
-        return value
-    catalog = _ident("Q2DASH_CATALOG", required("Q2DASH_CATALOG"))
-    schema = _ident("Q2DASH_SCHEMA", required("Q2DASH_SCHEMA"))
-    volume = _ident("Q2DASH_VOLUME", required("Q2DASH_VOLUME"))
-    dashboards_table = _ident("Q2DASH_DASHBOARDS_TABLE", get("Q2DASH_DASHBOARDS_TABLE", "dashboards"))
-    chat_messages_table = _ident("Q2DASH_CHAT_TABLE", get("Q2DASH_CHAT_TABLE", "chat_messages"))
-    llm_endpoint = get("DATABRICKS_LLM_ENDPOINT", "")
-    if not llm_endpoint:
-        raise ConfigError("DATABRICKS_LLM_ENDPOINT is required (Databricks serving endpoint name)")
-    host = get("DATABRICKS_HOST", "").rstrip("/")
-    if host and not host.startswith(("http://", "https://")):
-        host = "https://" + host
-    source_uri = get("Q2DASH_DATABRICKS_SOURCE_URI", "")
-    if not source_uri and host and get("Q2DASH_DATABRICKS_HTTP_PATH"):
-        path = get("Q2DASH_DATABRICKS_HTTP_PATH", "").lstrip("/")
-        source_uri = f"databricks://token:${{DATABRICKS_TOKEN}}@{host.removeprefix('https://').removeprefix('http://')}/{path}"
-    if not source_uri:
-        source_uri = "sqlite://:memory:"
+    get = lambda name: (source.get(name) or "").strip() or None
+
+    auth_mode = _choice("Q2DASH_AUTH", get("Q2DASH_AUTH"), ("connect", "header", "local"))
+    publisher_mode = _choice("Q2DASH_PUBLISHER", get("Q2DASH_PUBLISHER"), ("connect", "none"))
+    app_backend = _choice("Q2DASH_APP_BACKEND", get("Q2DASH_APP_BACKEND"), ("sql", "databricks"))
+    llm_provider = _choice(
+        "Q2DASH_LLM_PROVIDER", get("Q2DASH_LLM_PROVIDER"), ("openai_compatible", "databricks")
+    )
+    data_sources = _parse_data_sources(get("Q2DASH_DATA_SOURCES"))
+
+    if publisher_mode == "connect" and auth_mode != "connect":
+        raise ConfigError("Q2DASH_PUBLISHER=connect requires Q2DASH_AUTH=connect")
+    if any(s.is_databricks_viewer for s in data_sources.values()) and auth_mode != "connect":
+        raise ConfigError("data sources with auth=connect_databricks_viewer require Q2DASH_AUTH=connect")
+
+    # App backend configuration
+    app_db_url = get("Q2DASH_APP_DB_URL")
+    app_files_dir = get("Q2DASH_APP_FILES_DIR")
+    catalog = schema = volume = None
+    dashboards_table = _ident("Q2DASH_DASHBOARDS_TABLE", get("Q2DASH_DASHBOARDS_TABLE") or "dashboards")
+    chat_messages_table = _ident("Q2DASH_CHAT_TABLE", get("Q2DASH_CHAT_TABLE") or "chat_messages")
+    databricks_host = None
+    databricks_warehouse_id = None
+    if app_backend == "sql":
+        if not app_db_url:
+            raise ConfigError("Q2DASH_APP_DB_URL is required when Q2DASH_APP_BACKEND=sql")
+        if not app_files_dir:
+            raise ConfigError("Q2DASH_APP_FILES_DIR is required when Q2DASH_APP_BACKEND=sql")
+    else:
+        if auth_mode != "connect":
+            raise ConfigError("Q2DASH_APP_BACKEND=databricks requires Q2DASH_AUTH=connect (viewer OAuth)")
+        catalog = _ident("Q2DASH_CATALOG", get("Q2DASH_CATALOG") or "")
+        schema = _ident("Q2DASH_SCHEMA", get("Q2DASH_SCHEMA") or "")
+        volume = _ident("Q2DASH_VOLUME", get("Q2DASH_VOLUME") or "")
+        databricks_warehouse_id = get("Q2DASH_DATABRICKS_WAREHOUSE_ID") or get("DATABRICKS_WAREHOUSE_ID")
+        if not databricks_warehouse_id:
+            raise ConfigError(
+                "Q2DASH_DATABRICKS_WAREHOUSE_ID (or DATABRICKS_WAREHOUSE_ID) is required when Q2DASH_APP_BACKEND=databricks"
+            )
+
+    # Auth configuration
+    user_header = get("Q2DASH_USER_HEADER")
+    local_user = get("Q2DASH_USER") or "local"
+    if auth_mode == "header" and not user_header:
+        raise ConfigError("Q2DASH_USER_HEADER is required when Q2DASH_AUTH=header")
+    if auth_mode == "connect" and not user_header:
+        user_header = "X-Forwarded-User"
+
+    # LLM configuration
+    llm_endpoint = None
+    llm_base_url = llm_model = llm_api_key = None
+    llm_headers: dict[str, str] = {}
+    if llm_provider == "databricks":
+        if auth_mode != "connect":
+            raise ConfigError("Q2DASH_LLM_PROVIDER=databricks requires Q2DASH_AUTH=connect (viewer OAuth)")
+        llm_endpoint = get("DATABRICKS_LLM_ENDPOINT")
+        if not llm_endpoint:
+            raise ConfigError("DATABRICKS_LLM_ENDPOINT is required when Q2DASH_LLM_PROVIDER=databricks")
+        databricks_host = get("DATABRICKS_HOST")
+        if databricks_host and not databricks_host.startswith(("http://", "https://")):
+            databricks_host = "https://" + databricks_host
+        if not databricks_host:
+            raise ConfigError("DATABRICKS_HOST is required when Q2DASH_LLM_PROVIDER=databricks")
+    else:
+        llm_base_url = get("Q2DASH_LLM_BASE_URL")
+        llm_model = get("Q2DASH_LLM_MODEL")
+        llm_api_key = get("Q2DASH_LLM_API_KEY")
+        if not llm_base_url:
+            raise ConfigError("Q2DASH_LLM_BASE_URL is required when Q2DASH_LLM_PROVIDER=openai_compatible")
+        if not llm_model:
+            raise ConfigError("Q2DASH_LLM_MODEL is required when Q2DASH_LLM_PROVIDER=openai_compatible")
+        if not llm_api_key:
+            raise ConfigError("Q2DASH_LLM_API_KEY is required when Q2DASH_LLM_PROVIDER=openai_compatible")
+        raw_headers = get("Q2DASH_LLM_HEADERS_JSON")
+        if raw_headers:
+            try:
+                parsed = json.loads(raw_headers)
+            except json.JSONDecodeError as exc:
+                raise ConfigError(f"Q2DASH_LLM_HEADERS_JSON must be valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
+                raise ConfigError("Q2DASH_LLM_HEADERS_JSON must be a JSON object mapping header names to strings")
+            llm_headers = parsed
+
+    # Any Databricks use needs an explicit host.
+    if app_backend == "databricks" or llm_provider == "databricks" or any(s.is_databricks_viewer for s in data_sources.values()):
+        if databricks_host is None:
+            databricks_host = get("DATABRICKS_HOST")
+            if databricks_host and not databricks_host.startswith(("http://", "https://")):
+                databricks_host = "https://" + databricks_host
+        if not databricks_host:
+            raise ConfigError("DATABRICKS_HOST is required for Databricks app backend, LLM provider or viewer sources")
+
     try:
-        max_tokens = int(get("Q2DASH_LLM_MAX_TOKENS", "4096"))
-        max_tool_rounds = int(get("Q2DASH_MAX_TOOL_ROUNDS", "8"))
-        history_limit = int(get("Q2DASH_HISTORY_LIMIT", "40"))
+        max_tokens = int(get("Q2DASH_LLM_MAX_TOKENS") or "4096")
+        max_tool_rounds = int(get("Q2DASH_MAX_TOOL_ROUNDS") or "8")
+        history_limit = int(get("Q2DASH_HISTORY_LIMIT") or "40")
     except ValueError as exc:
         raise ConfigError(f"invalid integer setting: {exc}") from exc
+
+    export_dir = get("Q2DASH_EXPORT_DIR")
+    export_requirements = get("Q2DASH_EXPORT_REQUIREMENTS") or DEFAULT_EXPORT_REQUIREMENTS
+
     return Config(
+        auth_mode=auth_mode,
+        publisher_mode=publisher_mode,
+        app_backend=app_backend,
+        llm_provider=llm_provider,
+        data_sources=data_sources,
+        app_db_url=app_db_url,
+        app_files_dir=app_files_dir,
         catalog=catalog,
         schema=schema,
         volume=volume,
         dashboards_table=dashboards_table,
         chat_messages_table=chat_messages_table,
-        llm_endpoint=llm_endpoint,
-        app_name=get("Q2DASH_APP_NAME", "q2dash-chat"),
-        user_header=get("Q2DASH_USER_HEADER", "X-Forwarded-User"),
-        databricks_host=host or "https://localhost",
-        databricks_warehouse_id=get("Q2DASH_DATABRICKS_WAREHOUSE_ID", get("DATABRICKS_WAREHOUSE_ID")),
-        databricks_source_uri=source_uri,
+        user_header=user_header,
+        local_user=local_user,
         connect_audience=get("Q2DASH_CONNECT_INTEGRATION_GUID"),
         databricks_audience=get("Q2DASH_DATABRICKS_INTEGRATION_GUID"),
         connect_server=(get("CONNECT_SERVER") or "").rstrip("/") or None,
-        local_root=get("Q2DASH_LOCAL_ROOT"),
-        dev_user=get("Q2DASH_DEV_USER"),
-        dev_databricks_token=get("Q2DASH_DEV_DATABRICKS_TOKEN"),
-        dev_connect_api_key=get("Q2DASH_DEV_CONNECT_API_KEY"),
+        databricks_host=databricks_host,
+        databricks_warehouse_id=databricks_warehouse_id,
+        llm_endpoint=llm_endpoint,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        llm_headers=llm_headers,
+        export_dir=export_dir,
+        export_requirements=export_requirements,
+        app_name=get("Q2DASH_APP_NAME") or "q2dash-chat",
         llm_max_tokens=max_tokens,
         max_tool_rounds=max_tool_rounds,
         history_limit=history_limit,

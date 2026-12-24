@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "metadata": {
+    "appmode": "python-shiny",
+    "entrypoint": "app.py"
+  },
+  "python": {
+    "version": "3.11",
+    "package_manager": {"name": "pip"},
+    "package_file": "requirements.txt"
+  },
+  "integration_requests": [
+    {"type": "connect", "auth_type": "Visitor API Key"}
+  ]
+}

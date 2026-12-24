@@ -1,17 +1,16 @@
-"""Workspace storage interfaces and adapters.
-
-The production adapter stores dashboard metadata, ownership, working QMD and
-chat history in two Unity Catalog tables, and immutable QMD versions in a
-Unity Catalog volume. A memory/local adapter supports development and tests.
-"""
+"""Workspace storage: SQL database + folder, Databricks UC + volume, and test helpers."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
+
+from sqlalchemy import Column, MetaData, String, Table, Text, create_engine, delete, insert, select, update
 
 from .config import Config
 from .identity import AuthError
@@ -45,10 +44,11 @@ def dashboards_ddl(config: Config) -> str:
   slug STRING NOT NULL,
   owner STRING NOT NULL,
   editors ARRAY<STRING> NOT NULL,
-  volume_path STRING NOT NULL,
+  files_path STRING NOT NULL,
   current_version STRING,
   working_qmd STRING NOT NULL,
   pinned_tables ARRAY<STRING> NOT NULL,
+  data_source STRING NOT NULL,
   connect_content_guid STRING,
   connect_content_url STRING,
   publish_status STRING NOT NULL,
@@ -79,9 +79,7 @@ def render_setup_sql(
     dashboards_table: str = "dashboards",
     chat_messages_table: str = "chat_messages",
 ) -> str:
-    """Render workspace DDL for the explicitly configured Unity Catalog names."""
-    import re
-
+    """Render Databricks workspace DDL for explicit Unity Catalog names."""
     pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     for label, value in [
         ("catalog", catalog), ("schema", schema), ("volume", volume),
@@ -89,7 +87,7 @@ def render_setup_sql(
     ]:
         if not pattern.match(value):
             raise StoreError(f"{label} must be a valid SQL identifier, got {value!r}")
-    return f"""-- q2dash-chat workspace setup
+    return f"""-- q2dash-chat Databricks workspace setup
 -- Catalog: {catalog}; Schema: {schema}; Volume: {volume}
 CREATE SCHEMA IF NOT EXISTS `{catalog}`.`{schema}`;
 
@@ -101,10 +99,11 @@ CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{dashboards_table}` (
   slug STRING NOT NULL,
   owner STRING NOT NULL,
   editors ARRAY<STRING> NOT NULL,
-  volume_path STRING NOT NULL,
+  files_path STRING NOT NULL,
   current_version STRING,
   working_qmd STRING NOT NULL,
   pinned_tables ARRAY<STRING> NOT NULL,
+  data_source STRING NOT NULL,
   connect_content_guid STRING,
   connect_content_url STRING,
   publish_status STRING NOT NULL,
@@ -129,18 +128,15 @@ CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{chat_messages_table}` (
 
 def setup_sql(config: Config) -> str:
     return render_setup_sql(
-        config.catalog,
-        config.schema,
-        config.volume,
-        config.dashboards_table,
-        config.chat_messages_table,
+        config.catalog or "", config.schema or "", config.volume or "",
+        config.dashboards_table, config.chat_messages_table,
     )
 
 
 class WorkspaceStore(Protocol):
     def ensure_ready(self) -> None: ...
     def list_dashboards(self, user: str) -> list[Dashboard]: ...
-    def create_dashboard(self, owner: str, name: str, working_qmd: str) -> Dashboard: ...
+    def create_dashboard(self, owner: str, name: str, working_qmd: str, data_source: str) -> Dashboard: ...
     def get_dashboard(self, dashboard_id: str, user: str | None = None) -> Dashboard: ...
     def update_dashboard(self, dashboard: Dashboard, user: str) -> Dashboard: ...
     def delete_dashboard(self, dashboard_id: str, user: str) -> None: ...
@@ -153,7 +149,7 @@ class WorkspaceStore(Protocol):
 
 
 class MemoryStore:
-    """In-memory store used by tests and local sessions."""
+    """In-memory store used by tests (and as base for LocalStore)."""
 
     def __init__(self) -> None:
         self.dashboards: dict[str, Dashboard] = {}
@@ -167,10 +163,12 @@ class MemoryStore:
         owned = [d for d in self.dashboards.values() if d.can_view(user)]
         return sorted(owned, key=lambda d: d.updated_at, reverse=True)
 
-    def create_dashboard(self, owner: str, name: str, working_qmd: str) -> Dashboard:
+    def create_dashboard(self, owner: str, name: str, working_qmd: str, data_source: str) -> Dashboard:
         name = name.strip()
         if not name:
             raise StoreError("dashboard name is required")
+        if not data_source:
+            raise StoreError("data_source is required")
         base = slugify(name)
         existing = {d.slug for d in self.dashboards.values() if d.owner == owner}
         slug = base
@@ -181,9 +179,9 @@ class MemoryStore:
         now = utc_now()
         dashboard = Dashboard(
             id=new_id(), name=name, slug=slug, owner=owner, editors=[],
-            volume_path=f"/Volumes/local/q2dash/dashboards/{slug}",
+            files_path=f"/Volumes/local/q2dash/dashboards/{slug}",
             current_version=None, working_qmd=working_qmd, pinned_tables=[],
-            created_at=now, updated_at=now,
+            data_source=data_source, created_at=now, updated_at=now,
         )
         self.dashboards[dashboard.id] = dashboard
         self.messages[dashboard.id] = []
@@ -256,6 +254,8 @@ class MemoryStore:
 
     def get_version(self, dashboard_id: str, version: str, user: str) -> str:
         self.get_dashboard(dashboard_id, user)
+        if not _VERSION.match(version):
+            raise StoreError(f"invalid version {version!r}")
         try:
             return self.versions[(dashboard_id, version)]
         except KeyError as exc:
@@ -273,11 +273,7 @@ class MemoryStore:
 
 
 class LocalStore(MemoryStore):
-    """A small file-backed store for local development.
-
-    State is saved as JSON under the configured root; version QMD files live
-    under `versions/<dashboard-id>/<version>.qmd`.
-    """
+    """File-backed JSON store kept as a test/development helper only."""
 
     def __init__(self, root: str | Path) -> None:
         super().__init__()
@@ -297,9 +293,8 @@ class LocalStore(MemoryStore):
         }
         for key, messages in self.messages.items():
             for index, message in enumerate(messages):
-                if message.id:
-                    continue
-                message.id = f"{key}-{index}"
+                if not message.id:
+                    message.id = f"{key}-{index}"
         self.versions = {}
         for path in (self.root / "versions").glob("*/*.qmd"):
             self.versions[(path.parent.name, path.stem)] = path.read_text(encoding="utf-8")
@@ -316,8 +311,8 @@ class LocalStore(MemoryStore):
         tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         tmp.replace(self._state_file)
 
-    def create_dashboard(self, owner: str, name: str, working_qmd: str) -> Dashboard:
-        dashboard = super().create_dashboard(owner, name, working_qmd)
+    def create_dashboard(self, owner: str, name: str, working_qmd: str, data_source: str) -> Dashboard:
+        dashboard = super().create_dashboard(owner, name, working_qmd, data_source)
         self._persist()
         return dashboard
 
@@ -357,29 +352,12 @@ class LocalStore(MemoryStore):
         return result
 
 
-# ---------------------------------------------------------------------------
-# Databricks adapter
-# ---------------------------------------------------------------------------
-
-class SqlClient(Protocol):
-    def query(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
-    def execute(self, sql: str, params: dict[str, Any] | None = None) -> None: ...
-
-
-class VolumeClient(Protocol):
-    def write_text(self, path: str, text: str, overwrite: bool = True) -> None: ...
-    def read_text(self, path: str) -> str: ...
-    def exists(self, path: str) -> bool: ...
-    def make_directory(self, path: str) -> None: ...
-    def delete(self, path: str) -> None: ...
-
-
 class DatabricksStore:
     """Unity Catalog tables + volume storage using viewer-scoped credentials."""
 
     DASHBOARD_COLUMNS = (
-        "id, name, slug, owner, editors, volume_path, current_version, working_qmd, "
-        "pinned_tables, connect_content_guid, connect_content_url, publish_status, created_at, updated_at"
+        "id, name, slug, owner, editors, files_path, current_version, working_qmd, "
+        "pinned_tables, data_source, connect_content_guid, connect_content_url, publish_status, created_at, updated_at"
     )
     MESSAGE_COLUMNS = "id, dashboard_id, created_at, user, role, content, tool_name, tool_args, tool_result, request_id"
 
@@ -400,9 +378,7 @@ class DatabricksStore:
     def _row_to_dashboard(self, row: dict[str, Any]) -> Dashboard:
         def value(name: str, default: Any = None) -> Any:
             val = row.get(name, default)
-            if hasattr(val, "asDict"):
-                return val.asDict()
-            return val
+            return val.asDict() if hasattr(val, "asDict") else val
         def text(name: str, default: str = "") -> str:
             value_ = value(name, default)
             return default if value_ is None else str(value_)
@@ -416,9 +392,10 @@ class DatabricksStore:
             return None if value_ is None or str(value_) == "" else str(value_)
         return Dashboard(
             id=text("id"), name=text("name"), slug=text("slug"), owner=text("owner"),
-            editors=array("editors"), volume_path=text("volume_path"),
+            editors=array("editors"), files_path=text("files_path"),
             current_version=nullable("current_version"), working_qmd=text("working_qmd"),
-            pinned_tables=array("pinned_tables"), connect_content_guid=nullable("connect_content_guid"),
+            pinned_tables=array("pinned_tables"), data_source=text("data_source"),
+            connect_content_guid=nullable("connect_content_guid"),
             connect_content_url=nullable("connect_content_url"), publish_status=text("publish_status", "draft"),
             created_at=text("created_at"), updated_at=text("updated_at"),
         )
@@ -426,9 +403,7 @@ class DatabricksStore:
     def _row_to_message(self, row: dict[str, Any]) -> ChatMessage:
         def text(name: str, default: str | None = "") -> str | None:
             value_ = row.get(name, default)
-            if value_ is None:
-                return None
-            return str(value_)
+            return None if value_ is None else str(value_)
         return ChatMessage(
             id=text("id") or new_id(), dashboard_id=text("dashboard_id") or "", created_at=text("created_at") or utc_now(),
             user=text("user") or "", role=text("role") or "user", content=text("content") or "",
@@ -444,14 +419,14 @@ class DatabricksStore:
         )
         return [self._row_to_dashboard(row) for row in rows]
 
-    def create_dashboard(self, owner: str, name: str, working_qmd: str) -> Dashboard:
+    def create_dashboard(self, owner: str, name: str, working_qmd: str, data_source: str) -> Dashboard:
         name = name.strip()
         if not name:
             raise StoreError("dashboard name is required")
+        if not data_source:
+            raise StoreError("data_source is required")
         base = slugify(name)
-        existing = {
-            d.slug for d in self.list_dashboards(owner) if d.owner == owner
-        }
+        existing = {d.slug for d in self.list_dashboards(owner) if d.owner == owner}
         slug = base
         index = 2
         while slug in existing:
@@ -460,21 +435,22 @@ class DatabricksStore:
         dashboard_id = new_id()
         now = utc_now()
         safe_owner = re.sub(r"[^A-Za-z0-9._-]", "_", owner)
-        volume_path = f"{self.config.volume_root}/dashboards/{safe_owner}/{slug}"
-        self.volumes.make_directory(volume_path)
+        files_path = f"{self.config.volume_root}/dashboards/{safe_owner}/{slug}"
+        self.volumes.make_directory(files_path)
         dashboard = Dashboard(
-            id=dashboard_id, name=name, slug=slug, owner=owner, editors=[], volume_path=volume_path,
-            current_version=None, working_qmd=working_qmd, pinned_tables=[], created_at=now, updated_at=now,
+            id=dashboard_id, name=name, slug=slug, owner=owner, editors=[], files_path=files_path,
+            current_version=None, working_qmd=working_qmd, pinned_tables=[], data_source=data_source,
+            created_at=now, updated_at=now,
         )
         self.sql.execute(
             f"INSERT INTO {self.config.dashboards_full_table} ({self.DASHBOARD_COLUMNS}) VALUES ("
-            ":id, :name, :slug, :owner, :editors, :volume_path, :current_version, :working_qmd, "
-            ":pinned_tables, :connect_content_guid, :connect_content_url, :publish_status, :created_at, :updated_at)",
+            ":id, :name, :slug, :owner, :editors, :files_path, :current_version, :working_qmd, "
+            ":pinned_tables, :data_source, :connect_content_guid, :connect_content_url, :publish_status, :created_at, :updated_at)",
             {
                 "id": dashboard.id, "name": dashboard.name, "slug": dashboard.slug, "owner": owner,
-                "editors": [], "volume_path": volume_path, "current_version": None, "working_qmd": working_qmd,
-                "pinned_tables": [], "connect_content_guid": None, "connect_content_url": None,
-                "publish_status": "draft", "created_at": now, "updated_at": now,
+                "editors": [], "files_path": files_path, "current_version": None, "working_qmd": working_qmd,
+                "pinned_tables": [], "data_source": data_source, "connect_content_guid": None,
+                "connect_content_url": None, "publish_status": "draft", "created_at": now, "updated_at": now,
             },
         )
         return dashboard
@@ -511,7 +487,7 @@ class DatabricksStore:
             raise PermissionError_("only the owner can delete a dashboard")
         self.sql.execute(f"DELETE FROM {self.config.chat_full_table} WHERE dashboard_id = :id", {"id": dashboard_id})
         self.sql.execute(f"DELETE FROM {self.config.dashboards_full_table} WHERE id = :id", {"id": dashboard_id})
-        self.volumes.delete(dashboard.volume_path)
+        self.volumes.delete(dashboard.files_path)
 
     def update_editors(self, dashboard_id: str, user: str, editors: list[str]) -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)
@@ -565,7 +541,7 @@ class DatabricksStore:
         if not dashboard.can_edit(user):
             raise PermissionError_("not allowed to save")
         version = f"{utc_now().replace(':', '').replace('-', '')}-{uuid.uuid4().hex[:6]}"
-        directory = f"{dashboard.volume_path}/versions/{version}"
+        directory = f"{dashboard.files_path}/versions/{version}"
         self.volumes.make_directory(directory)
         self.volumes.write_text(f"{directory}/dashboard.qmd", qmd, overwrite=True)
         now = utc_now()
@@ -580,7 +556,7 @@ class DatabricksStore:
         dashboard = self.get_dashboard(dashboard_id, user)
         if not _VERSION.match(version):
             raise StoreError(f"invalid version {version!r}")
-        return self.volumes.read_text(f"{dashboard.volume_path}/versions/{version}/dashboard.qmd")
+        return self.volumes.read_text(f"{dashboard.files_path}/versions/{version}/dashboard.qmd")
 
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)
@@ -596,4 +572,235 @@ class DatabricksStore:
         dashboard.connect_content_url = url
         dashboard.publish_status = status
         dashboard.updated_at = now
+        return dashboard
+
+
+class SqlClient(Protocol):
+    def query(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> None: ...
+
+
+class VolumeClient(Protocol):
+    def write_text(self, path: str, text: str, overwrite: bool = True) -> None: ...
+    def read_text(self, path: str) -> str: ...
+    def exists(self, path: str) -> bool: ...
+    def make_directory(self, path: str) -> None: ...
+    def delete(self, path: str) -> None: ...
+
+
+class SqlAppStore:
+    """SQLAlchemy app database + local folder for non-Databricks deployments."""
+
+    def __init__(self, db_url: str, files_dir: str | Path, dashboards_table: str = "dashboards", chat_messages_table: str = "chat_messages") -> None:
+        self.db_url = db_url
+        self.files_dir = Path(files_dir)
+        connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+        self.engine = create_engine(db_url, future=True, connect_args=connect_args)
+        self.metadata = MetaData()
+        self.dashboards = Table(
+            dashboards_table, self.metadata,
+            Column("id", String(64), primary_key=True),
+            Column("name", String(255), nullable=False),
+            Column("slug", String(255), nullable=False),
+            Column("owner", String(255), nullable=False),
+            Column("editors", Text, nullable=False),
+            Column("files_path", Text, nullable=False),
+            Column("current_version", String(255), nullable=True),
+            Column("working_qmd", Text, nullable=False),
+            Column("pinned_tables", Text, nullable=False),
+            Column("data_source", String(255), nullable=False),
+            Column("connect_content_guid", String(255), nullable=True),
+            Column("connect_content_url", Text, nullable=True),
+            Column("publish_status", String(64), nullable=False),
+            Column("created_at", String(64), nullable=False),
+            Column("updated_at", String(64), nullable=False),
+        )
+        self.messages = Table(
+            chat_messages_table, self.metadata,
+            Column("id", String(64), primary_key=True),
+            Column("dashboard_id", String(64), nullable=False),
+            Column("created_at", String(64), nullable=False),
+            Column("user", String(255), nullable=False),
+            Column("role", String(32), nullable=False),
+            Column("content", Text, nullable=False),
+            Column("tool_name", String(255), nullable=True),
+            Column("tool_args", Text, nullable=True),
+            Column("tool_result", Text, nullable=True),
+            Column("request_id", String(255), nullable=True),
+        )
+
+    def ensure_ready(self) -> None:
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+        self.metadata.create_all(self.engine)
+
+    @staticmethod
+    def _json_list(text: Any) -> list[str]:
+        if not text:
+            return []
+        try:
+            value = json.loads(text) if isinstance(text, str) else text
+            return [str(item) for item in value] if isinstance(value, list) else []
+        except Exception:
+            return []
+
+    def _row_to_dashboard(self, row: Any) -> Dashboard:
+        data = dict(row._mapping)
+        return Dashboard(
+            id=str(data["id"]), name=str(data["name"]), slug=str(data["slug"]), owner=str(data["owner"]),
+            editors=self._json_list(data.get("editors")), files_path=str(data.get("files_path") or ""),
+            current_version=data.get("current_version"), working_qmd=str(data.get("working_qmd") or ""),
+            pinned_tables=self._json_list(data.get("pinned_tables")), data_source=str(data.get("data_source") or ""),
+            connect_content_guid=data.get("connect_content_guid"),
+            connect_content_url=data.get("connect_content_url"),
+            publish_status=str(data.get("publish_status") or "draft"),
+            created_at=str(data.get("created_at") or ""), updated_at=str(data.get("updated_at") or ""),
+        )
+
+    def _row_to_message(self, row: Any) -> ChatMessage:
+        data = dict(row._mapping)
+        return ChatMessage(
+            id=str(data["id"]), dashboard_id=str(data["dashboard_id"]), created_at=str(data["created_at"]),
+            user=str(data["user"]), role=str(data["role"]), content=str(data.get("content") or ""),
+            tool_name=data.get("tool_name"), tool_args=data.get("tool_args"),
+            tool_result=data.get("tool_result"), request_id=data.get("request_id"),
+        )
+
+    def list_dashboards(self, user: str) -> list[Dashboard]:
+        with self.engine.connect() as conn:
+            rows = [self._row_to_dashboard(r) for r in conn.execute(select(self.dashboards)).all()]
+        visible = [d for d in rows if d.can_view(user)]
+        return sorted(visible, key=lambda d: d.updated_at, reverse=True)
+
+    def create_dashboard(self, owner: str, name: str, working_qmd: str, data_source: str) -> Dashboard:
+        name = name.strip()
+        if not name:
+            raise StoreError("dashboard name is required")
+        if not data_source:
+            raise StoreError("data_source is required")
+        base = slugify(name)
+        existing = {d.slug for d in self.list_dashboards(owner) if d.owner == owner}
+        slug, index = base, 2
+        while slug in existing:
+            slug = f"{base}-{index}"
+            index += 1
+        dashboard_id, now = new_id(), utc_now()
+        safe_owner = re.sub(r"[^A-Za-z0-9._-]", "_", owner)
+        files_path = self.files_dir / "dashboards" / safe_owner / slug
+        files_path.mkdir(parents=True, exist_ok=True)
+        dashboard = Dashboard(
+            id=dashboard_id, name=name, slug=slug, owner=owner, editors=[], files_path=str(files_path),
+            current_version=None, working_qmd=working_qmd, pinned_tables=[], data_source=data_source,
+            created_at=now, updated_at=now,
+        )
+        with self.engine.begin() as conn:
+            conn.execute(insert(self.dashboards).values(
+                id=dashboard.id, name=dashboard.name, slug=dashboard.slug, owner=owner, editors="[]",
+                files_path=str(files_path), current_version=None, working_qmd=working_qmd, pinned_tables="[]",
+                data_source=data_source, connect_content_guid=None, connect_content_url=None,
+                publish_status="draft", created_at=now, updated_at=now,
+            ))
+        return dashboard
+
+    def get_dashboard(self, dashboard_id: str, user: str | None = None) -> Dashboard:
+        with self.engine.connect() as conn:
+            row = conn.execute(select(self.dashboards).where(self.dashboards.c.id == dashboard_id)).first()
+        if row is None:
+            raise StoreError(f"unknown dashboard {dashboard_id!r}")
+        dashboard = self._row_to_dashboard(row)
+        if user is not None and not dashboard.can_view(user):
+            raise PermissionError_(f"user {user!r} cannot access dashboard {dashboard_id!r}")
+        return dashboard
+
+    def update_dashboard(self, dashboard: Dashboard, user: str) -> Dashboard:
+        stored = self.get_dashboard(dashboard.id, user)
+        if not stored.can_edit(user):
+            raise PermissionError_("not allowed to edit dashboard")
+        now = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(self.dashboards).where(self.dashboards.c.id == dashboard.id).values(
+                name=dashboard.name, working_qmd=dashboard.working_qmd,
+                pinned_tables=json.dumps(list(dashboard.pinned_tables)), updated_at=now,
+            ))
+        dashboard.updated_at = now
+        return dashboard
+
+    def delete_dashboard(self, dashboard_id: str, user: str) -> None:
+        dashboard = self.get_dashboard(dashboard_id, user)
+        if not dashboard.is_owner(user):
+            raise PermissionError_("only the owner can delete a dashboard")
+        with self.engine.begin() as conn:
+            conn.execute(delete(self.messages).where(self.messages.c.dashboard_id == dashboard_id))
+            conn.execute(delete(self.dashboards).where(self.dashboards.c.id == dashboard_id))
+        shutil.rmtree(dashboard.files_path, ignore_errors=True)
+
+    def update_editors(self, dashboard_id: str, user: str, editors: list[str]) -> Dashboard:
+        dashboard = self.get_dashboard(dashboard_id, user)
+        if not dashboard.is_owner(user):
+            raise PermissionError_("only the owner can change editors")
+        clean = sorted({e.strip() for e in editors if e and e.strip() and e.strip() != dashboard.owner})
+        now = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(self.dashboards).where(self.dashboards.c.id == dashboard_id).values(
+                editors=json.dumps(clean), updated_at=now,
+            ))
+        dashboard.editors, dashboard.updated_at = clean, now
+        return dashboard
+
+    def append_messages(self, messages: list[ChatMessage]) -> None:
+        if not messages:
+            return
+        self.get_dashboard(messages[0].dashboard_id)
+        with self.engine.begin() as conn:
+            conn.execute(insert(self.messages), [m.to_dict() for m in messages])
+
+    def list_messages(self, dashboard_id: str, user: str, limit: int | None = None) -> list[ChatMessage]:
+        self.get_dashboard(dashboard_id, user)
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(self.messages).where(self.messages.c.dashboard_id == dashboard_id)).all()
+        messages = sorted((self._row_to_message(r) for r in rows), key=lambda m: (m.created_at, m.id))
+        if limit is not None and limit >= 0:
+            messages = messages[-limit:]
+        return messages
+
+    def clear_messages(self, dashboard_id: str, user: str) -> None:
+        self.get_dashboard(dashboard_id, user)
+        with self.engine.begin() as conn:
+            conn.execute(delete(self.messages).where(self.messages.c.dashboard_id == dashboard_id))
+
+    def save_version(self, dashboard_id: str, user: str, qmd: str) -> str:
+        dashboard = self.get_dashboard(dashboard_id, user)
+        if not dashboard.can_edit(user):
+            raise PermissionError_("not allowed to save")
+        version = f"{utc_now().replace(':', '').replace('-', '')}-{uuid.uuid4().hex[:6]}"
+        directory = Path(dashboard.files_path) / "versions" / version
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "dashboard.qmd").write_text(qmd, encoding="utf-8")
+        now = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(self.dashboards).where(self.dashboards.c.id == dashboard_id).values(
+                current_version=version, working_qmd=qmd, updated_at=now,
+            ))
+        dashboard.current_version, dashboard.working_qmd, dashboard.updated_at = version, qmd, now
+        return version
+
+    def get_version(self, dashboard_id: str, version: str, user: str) -> str:
+        dashboard = self.get_dashboard(dashboard_id, user)
+        if not _VERSION.match(version):
+            raise StoreError(f"invalid version {version!r}")
+        path = Path(dashboard.files_path) / "versions" / version / "dashboard.qmd"
+        if not path.is_file():
+            raise StoreError(f"unknown version {version!r}")
+        return path.read_text(encoding="utf-8")
+
+    def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
+        dashboard = self.get_dashboard(dashboard_id, user)
+        if not dashboard.can_edit(user):
+            raise PermissionError_("not allowed to publish")
+        now = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(self.dashboards).where(self.dashboards.c.id == dashboard_id).values(
+                connect_content_guid=guid, connect_content_url=url, publish_status=status, updated_at=now,
+            ))
+        dashboard.connect_content_guid, dashboard.connect_content_url = guid, url
+        dashboard.publish_status, dashboard.updated_at = status, now
         return dashboard
