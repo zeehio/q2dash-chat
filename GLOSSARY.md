@@ -60,6 +60,14 @@ _Avoid_: Login, identity backend
 The component that publishes a saved dashboard bundle to Posit Connect, or none when publication is handled outside the app.
 _Avoid_: Deployer, local mode
 
+**Live Preview**:
+An interactive preview that queries the **Dashboard Data Source** through q2dash's native session on every interaction, using the real data and SQL dialect.
+_Avoid_: Real preview, server preview
+
+**Sample Preview**:
+An interactive preview that embeds a bounded sample of referenced tables into q2dash's standalone browser runtime and evaluates SQL in SQLite.
+_Avoid_: Offline preview, fake preview
+
 **Exported Bundle**:
 A Shiny-for-Python bundle written to **App Files** for another process to publish; it is not a publication itself.
 _Avoid_: Publish, deployment

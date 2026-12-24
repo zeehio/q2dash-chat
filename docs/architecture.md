@@ -54,10 +54,11 @@ require `Q2DASH_AUTH=connect`.
 7. After the turn the working QMD and pinned tables are updated on the
    dashboard and user/assistant/compact-tool-trace rows are batch-inserted into
    `chat_messages`. No autosave versions are created.
-8. The preview pane calls `q2dash.export_dashboard` with the source credentials,
-   only the referenced/pinned tables and a 1000-row cap per table. The preview
-   is cached per dashboard content hash/session token and rendered in a
-   `sandbox="allow-scripts"` iframe.
+8. The preview pane renders in the selected mode: Live keeps a native q2dash
+   session (source credentials in memory) and forwards interactions as
+   `dash_event` calls; Sample calls `q2dash.export_dashboard` with only the
+   referenced/pinned tables and a 1000-row cap. Previews are cached per
+   dashboard content hash/session token/mode.
 
 ## Persistence
 
@@ -122,10 +123,18 @@ rendering engine.
   `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
   `shiny\nq2dash==0.1.4\n`). Exporting is not publishing. See
   [ADR 0006](adr/0006-local-bundle-export.md).
-- Preview runs q2dash's standalone interactive HTML export inside a sandboxed
-  iframe; embedded tables are referenced/pinned only (max 1000 rows/table) and
-  browser SQL executes in SQLite, so dialect-specific functions may not preview
-  even though live validation and the published app query the real source.
+- Preview has two modes selected by the **Preview data** switch (initial value
+  from `Q2DASH_PREVIEW_MODE=auto|live|standalone`):
+  - **Live** keeps a native q2dash session per dashboard/source/credentials
+    (`dash_create`/`dash_render`/`dash_event` via `NativeQ2DashBridge`), renders
+    the dashboard layout with server-side controls, and forwards iframe
+    param/selection/clear events through Shiny to `dash_event`. Queries execute
+    against the real source and dialect with no row cap; the session is
+    recreated when the draft/source/token changes.
+  - **Sample** uses `q2dash.export_dashboard` inside a sandboxed iframe;
+    embedded tables are referenced/pinned only (max 1000 rows/table) and browser
+    SQL executes in SQLite. It is fast and warehouse-free but may diverge on
+    dialect-specific SQL or large tables.
 
 ## Extension points
 

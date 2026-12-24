@@ -49,7 +49,8 @@ Required variables for this configuration:
 - `Q2DASH_DATA_SOURCES` — named dashboard data sources (see section 4).
 - Optional: `Q2DASH_USER` (default `local` when `Q2DASH_AUTH=local`),
   `Q2DASH_EXPORT_DIR` (enables “Export bundle”), `Q2DASH_EXPORT_REQUIREMENTS`
-  (default `shiny\nq2dash==0.1.4\n`), `Q2DASH_LLM_MAX_TOKENS`,
+  (default `shiny\nq2dash==0.1.4\n`), `Q2DASH_PREVIEW_MODE`
+  (`auto|live|standalone`, default `auto`), `Q2DASH_LLM_MAX_TOKENS`,
   `Q2DASH_MAX_TOOL_ROUNDS`, `Q2DASH_HISTORY_LIMIT`, `Q2DASH_APP_NAME`.
 
 ## 2. Posit Connect without Databricks
@@ -135,13 +136,23 @@ The viewer's Connect Databricks OAuth token is injected in memory as
 `${DATABRICKS_TOKEN}` for q2dash validation/preview and used by the SDK catalog
 adapter. No service-account or static-token fallback exists.
 
-**Preview note:** the interactive preview exports the dashboard to q2dash's
-standalone browser runtime, which executes SQL in SQLite with up to 1000 rows
-per referenced/pinned table and only those tables. SQLite-specific SQL works
-best; dialect-specific functions from Databricks or other databases may not
-render in the preview even though live validation and the published Shiny app
-use the real database. Missing a referenced table asks the assistant to load
-its table context.
+**Preview modes:** the Preview pane has a **Preview data** switch:
+
+- **Live (real data)** keeps a q2dash native session (`dash_create` /
+  `dash_render` / `dash_event`) with the dashboard source and viewer
+  credentials. Parameters, tabs and chart/table clicks run the dashboard's SQL
+  against the real database/dialect (Databricks included) with no 1000-row cap;
+  each interaction hits the source, so latency/cost depend on the warehouse.
+- **Sample (local)** exports the dashboard with q2dash's standalone browser
+  runtime: only referenced/pinned tables, up to 1000 rows per table, SQL in
+  SQLite inside the iframe. Good for fast layout/design iteration and offline
+  demos; dialect-specific functions may not preview.
+
+`Q2DASH_PREVIEW_MODE` sets the initial selection (`auto` = live when any
+configured source is `connect_databricks_viewer`, otherwise sample); the switch
+overrides it while editing. If live fails, switch to Sample or fix credentials.
+In live mode, missing a referenced table is handled by q2dash's normal SQL
+errors; pin/describe tables first when needed.
 
 ## 4. Dashboard data sources (`Q2DASH_DATA_SOURCES`)
 

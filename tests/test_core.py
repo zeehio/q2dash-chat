@@ -510,6 +510,28 @@ class ServiceAgentTests(unittest.TestCase):
         self.assertEqual(len(self.catalog_client.profile_calls), 1)
         self.assertIn("profile_table", json.dumps(tool_schemas()))
 
+    def test_live_preview_session_is_reused_and_events_apply(self):
+        from q2dash_chat.livepreview import render_live_preview_document
+        dash = self.service.create_dashboard("alice", "Live", "local")
+        built = self.service.live_preview_document(dash)
+        self.assertTrue(built["ok"], built)
+        self.assertIn("data-dash-mark", built["html"])
+        self.assertIn("region_pick", built["metadata"]["selections"])
+        self.assertEqual(getattr(self.bridge, "live_creates", 0), 1)
+        again = self.service.live_preview_document(dash)
+        self.assertTrue(again["ok"])
+        self.assertEqual(self.bridge.live_creates, 1)
+        event = self.service.live_preview_event(dash, {"type": "set_param", "name": "region", "value": "North"})
+        self.assertTrue(event["ok"], event)
+        self.assertEqual(self.bridge.live_events[-1], {"type": "set_param", "name": "region", "value": "North"})
+        dash.working_qmd = "---\ntitle: Changed\n---\n"
+        self.service.live_preview_document(dash)
+        self.assertEqual(self.bridge.live_creates, 2)
+        doc = render_live_preview_document(built, "Live")
+        self.assertIn("Live preview", doc)
+        self.assertIn("live_preview_event", doc)
+        self.assertIn("data-param", doc)
+
     def test_preview_document_embeds_referenced_tables_and_is_bounded(self):
         dash = self.service.create_dashboard("alice", "Preview", "local")
         # Starter draft has no models: export with no tables (embedded runtime only).

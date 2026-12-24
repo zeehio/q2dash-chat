@@ -14,6 +14,7 @@ from .bridge import NativeQ2DashBridge, Q2DashBridgeError
 from .config import Config, ConfigError, load_config
 from .databricks import SdkSqlClient, SdkVolumeClient
 from .identity import IdentityError, resolve_user
+from .livepreview import render_live_preview_document
 from .llm import make_llm_provider
 from .publisher import ConnectPublisher, NoPublisher, PublisherError
 from .service import ChatService
@@ -126,6 +127,22 @@ def create_app(
         controls.append(ui.tags.div(*action_buttons, style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"))
         if export_note is not None:
             controls.append(export_note)
+        if cfg is not None:
+            if cfg.preview_mode == "live":
+                initial_preview = "live"
+            elif cfg.preview_mode == "standalone":
+                initial_preview = "standalone"
+            else:
+                initial_preview = "live" if any(s.is_databricks_viewer for s in cfg.data_sources.values()) else "standalone"
+            controls.append(
+                ui.input_radio_buttons(
+                    "preview_mode",
+                    "Preview data",
+                    choices={"live": "Live (real data)", "standalone": "Sample (local)"},
+                    selected=initial_preview,
+                    inline=True,
+                )
+            )
         controls.extend([
             ui.hr(),
             ui.input_text("editor", None, placeholder="Username to add/remove"),
@@ -167,6 +184,7 @@ def create_app(
         state = reactive.value({"dashboards": [], "current": None, "messages": [], "error": config_error, "status": ""})
         service_cache: dict[str, Any] = {}
         preview_cache: dict[str, Any] = {"key": None, "html": None, "error": None}
+        preview_version = reactive.value(0)
 
         def get_service() -> ChatService:
             if cfg is None:
@@ -295,6 +313,30 @@ def create_app(
                 fail(exc)
 
         @reactive.effect
+        @reactive.event(input.live_preview_event)
+        def _live_preview_event():
+            payload = input.live_preview_event()
+            if not isinstance(payload, dict):
+                return
+            event = payload.get("event")
+            if not isinstance(event, dict):
+                return
+            dash = state.get()["current"]
+            if dash is None:
+                return
+            try:
+                service = get_service()
+                headers = _headers(session)
+                session_token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
+                result = service.live_preview_event(dash, event, headers, session_token)
+                if not result.get("ok"):
+                    fail(RuntimeError(result.get("error") or "live preview event failed"))
+                preview_version.set(preview_version.get() + 1)
+            except Exception as exc:
+                fail(exc)
+                preview_version.set(preview_version.get() + 1)
+
+        @reactive.effect
         @reactive.event(input.add_editor, input.remove_editor)
         def _editors():
             try:
@@ -398,24 +440,45 @@ def create_app(
                 service = get_service()
                 headers = _headers(session)
                 session_token = headers.get("Posit-Connect-User-Session-Token") or headers.get("posit-connect-user-session-token")
+                mode = "standalone"
+                if cfg is not None:
+                    mode = input.preview_mode() or "standalone"
                 key = (
                     dash.id,
                     hashlib.sha256(dash.working_qmd.encode("utf-8")).hexdigest(),
                     hashlib.sha256((session_token or "").encode("utf-8")).hexdigest()[:16],
+                    mode,
+                    preview_version.get() if mode == "live" else 0,
                 )
                 if preview_cache["key"] != key:
-                    built = service.preview_document(dash, headers, session_token)
-                    if not built.get("ok"):
-                        msg = built.get("error") or built.get("text") or "preview unavailable"
-                        preview_cache.update(key=key, html=None, error=str(msg)[:2000])
+                    if mode == "live":
+                        built = service.live_preview_document(dash, headers, session_token)
+                        if not built.get("ok"):
+                            msg = built.get("error") or "live preview unavailable"
+                            preview_cache.update(key=key, html=None, error=str(msg)[:2000])
+                        else:
+                            document = render_live_preview_document(built, dash.name)
+                            preview_cache.update(key=key, html=document, error=None)
                     else:
-                        preview_cache.update(key=key, html=str(built.get("html", "")), error=None)
+                        built = service.preview_document(dash, headers, session_token)
+                        if not built.get("ok"):
+                            msg = built.get("error") or built.get("text") or "preview unavailable"
+                            preview_cache.update(key=key, html=None, error=str(msg)[:2000])
+                        else:
+                            preview_cache.update(key=key, html=str(built.get("html", "")), error=None)
                 if preview_cache["error"]:
-                    return ui.div(ui.tags.small(preview_cache["error"]), class_="q2dash-error")
+                    hint = (
+                        " Live preview failed; switch Preview data to Sample (local) to use the offline preview."
+                        if mode == "live"
+                        else ""
+                    )
+                    return ui.div(ui.tags.small(preview_cache["error"] + hint), class_="q2dash-error")
                 document = preview_cache["html"] or ""
+                sandbox = "allow-scripts allow-same-origin" if mode == "live" else "allow-scripts"
+                title = "Live dashboard preview" if mode == "live" else "Interactive dashboard preview"
                 return ui.HTML(
-                    f'<iframe class="q2dash-preview" title="Interactive dashboard preview" '
-                    f'sandbox="allow-scripts" srcdoc="{html.escape(document, quote=True)}"></iframe>'
+                    f'<iframe class="q2dash-preview" title="{title}" '
+                    f'sandbox="{sandbox}" srcdoc="{html.escape(document, quote=True)}"></iframe>'
                 )
             except Exception as exc:
                 return ui.div(ui.tags.small(str(exc)), class_="q2dash-error")

@@ -21,6 +21,12 @@ class Q2DashBridge(Protocol):
     def validate_live(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
     def render_fragment(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
     def export_html(self, source: str, base_dir: str, credentials: dict[str, str], tables: list[str] | None = None, max_rows: int | None = None) -> dict[str, Any]: ...
+    def live_create(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]: ...
+    def live_destroy(self, handle: int) -> None: ...
+    def live_render(self, handle: int) -> dict[str, Any]: ...
+    def live_metadata(self, handle: int) -> dict[str, Any]: ...
+    def live_state(self, handle: int) -> dict[str, Any]: ...
+    def live_event(self, handle: int, event: dict[str, Any]) -> dict[str, Any]: ...
 
 
 class NativeQ2DashBridge:
@@ -117,6 +123,35 @@ class NativeQ2DashBridge:
             shutil.rmtree(out_dir, ignore_errors=True)
 
 
+    # Native live preview session methods (q2dash dash_python session engine)
+    def live_create(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        inspected = self.inspect(source, base_dir)
+        if not inspected.get("parse_ok"):
+            return {"ok": False, "error": inspected.get("parse_error", "invalid dashboard")}
+        raw_dashboard = inspected.get("raw_dashboard")
+        return json.loads(
+            self.native.dash_create(json.dumps(raw_dashboard), "", json.dumps(credentials))
+        )
+
+    def live_destroy(self, handle: int) -> None:
+        try:
+            self.native.dash_destroy(handle)
+        except Exception:
+            pass
+
+    def live_render(self, handle: int) -> dict[str, Any]:
+        return json.loads(self.native.dash_render(handle))
+
+    def live_metadata(self, handle: int) -> dict[str, Any]:
+        return json.loads(self.native.dash_metadata(handle))
+
+    def live_state(self, handle: int) -> dict[str, Any]:
+        return json.loads(self.native.dash_state(handle))
+
+    def live_event(self, handle: int, event: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(self.native.dash_event(handle, json.dumps(event)))
+
+
 class TestBridge:
     """Small deterministic bridge for tests and offline development."""
 
@@ -184,6 +219,29 @@ class TestBridge:
             "warnings": [],
             "diagnostics": [],
         }
+
+    def live_create(self, source: str, base_dir: str, credentials: dict[str, str]) -> dict[str, Any]:
+        self._next_handle = getattr(self, "_next_handle", 0) + 1
+        self.live_creates = getattr(self, "live_creates", 0) + 1
+        self.live_events = getattr(self, "live_events", [])
+        return {"ok": True, "handle": self._next_handle}
+
+    def live_destroy(self, handle: int) -> None:
+        return None
+
+    def live_render(self, handle: int) -> dict[str, Any]:
+        return {"ok": True, "html": f"<div class='card'><div data-component='trend'><svg><rect data-dash-mark='0'></rect></svg></div><script type='application/json' id='dash-plot-data'>{{\"trend\":{{\"columns\":[\"region\"],\"rows\":[[\"North\"]]}}}}</script></div>"}
+
+    def live_metadata(self, handle: int) -> dict[str, Any]:
+        return {"ok": True, "selections": {"region_pick": {"from": "trend", "on": "click", "dimensions": ["region"], "mode": "toggle"}}, "params": {}}
+
+    def live_state(self, handle: int) -> dict[str, Any]:
+        return {"ok": True, "params": {}, "selections": {}}
+
+    def live_event(self, handle: int, event: dict[str, Any]) -> dict[str, Any]:
+        self.live_events = getattr(self, "live_events", [])
+        self.live_events.append(event)
+        return {"ok": True, "state": {"params": {}, "selections": {}}}
 
 
 def local_work_dir(prefix: str = "q2dash-chat-") -> str:

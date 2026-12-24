@@ -37,9 +37,12 @@ and can export a Shiny bundle to a folder for another process to publish.
   without raw SQL access.
 - The bundled q2dash authoring Skill is loaded into the system prompt, with
   q2dash inspection/validation/studio tools.
-- Interactive preview: the preview iframe runs q2dash's standalone browser
-  runtime with only the referenced/pinned tables (capped at 1000 rows per
-  table) and viewer credentials, so filters, tabs and chart clicks work.
+- Interactive preview with a per-edit switch **Live (real data)** / **Sample
+  (local)**: live uses q2dash's native session engine against the real source
+  and dialect (no row cap); sample uses the standalone browser runtime with
+  only referenced/pinned tables (capped at 1000 rows per table, SQLite in the
+  browser). `Q2DASH_PREVIEW_MODE=auto|live|standalone` sets the initial choice
+  (`auto`: live for Databricks viewer sources, sample otherwise).
 - Explicit **Save** creates an immutable QMD version in App Files; **Publish**
   (Connect only) deploys a Shiny bundle as the viewer; **Export bundle** writes
   a Shiny bundle to `Q2DASH_EXPORT_DIR` without publishing.

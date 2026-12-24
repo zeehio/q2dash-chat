@@ -83,9 +83,10 @@ class Config:
     llm_api_key: str | None = None
     llm_headers: dict[str, str] = field(default_factory=dict)
 
-    # Export bundle
+    # Export bundle and preview
     export_dir: str | None = None
     export_requirements: str = DEFAULT_EXPORT_REQUIREMENTS
+    preview_mode: str = "auto"  # auto | live | standalone
 
     app_name: str = "q2dash-chat"
     llm_max_tokens: int = 4096
@@ -251,6 +252,9 @@ def load_config(env: dict[str, str] | None = None) -> Config:
 
     export_dir = get("Q2DASH_EXPORT_DIR")
     export_requirements = get("Q2DASH_EXPORT_REQUIREMENTS") or DEFAULT_EXPORT_REQUIREMENTS
+    preview_mode = (get("Q2DASH_PREVIEW_MODE") or "auto").strip().lower()
+    if preview_mode not in ("auto", "live", "standalone"):
+        raise ConfigError("Q2DASH_PREVIEW_MODE must be auto, live or standalone")
 
     return Config(
         auth_mode=auth_mode,
@@ -279,6 +283,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         llm_headers=llm_headers,
         export_dir=export_dir,
         export_requirements=export_requirements,
+        preview_mode=preview_mode,
         app_name=get("Q2DASH_APP_NAME") or "q2dash-chat",
         llm_max_tokens=max_tokens,
         max_tool_rounds=max_tool_rounds,

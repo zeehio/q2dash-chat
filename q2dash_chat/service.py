@@ -1,6 +1,7 @@
 """Dashboard workspace service, authoring tools and chat agent loop."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tempfile
@@ -283,6 +284,7 @@ class ChatService:
         self.publisher = publisher
         self._skill: str | None = None
         self._profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._live_preview: dict[str, Any] = {"key": None, "handle": None}
 
     def work_base(self) -> str:
         return tempfile.gettempdir()
@@ -416,6 +418,73 @@ class ChatService:
             tables=tables,
             max_rows=max_rows,
         )
+
+    def _live_session(
+        self,
+        dashboard: Dashboard,
+        headers: dict[str, str] | None = None,
+        session_token: str | None = None,
+    ) -> tuple[int | None, str | None]:
+        source = self._source_for(dashboard)
+        viewer_token = self._viewer_token(source, headers, session_token)
+        credentials = source_credentials(source, viewer_token)
+        key = (
+            dashboard.id,
+            hashlib.sha256(dashboard.working_qmd.encode("utf-8")).hexdigest(),
+            source.name,
+            hashlib.sha256((viewer_token or "").encode("utf-8")).hexdigest()[:16],
+        )
+        handle = self._live_preview.get("handle")
+        if self._live_preview.get("key") == key and handle is not None:
+            return handle, None
+        if handle is not None:
+            self.bridge.live_destroy(handle)
+        self._live_preview = {"key": None, "handle": None}
+        created = self.bridge.live_create(dashboard.working_qmd, self.work_base(), credentials)
+        if not created.get("ok"):
+            return None, str(created.get("error") or "could not create live preview session")
+        new_handle = created.get("handle")
+        if new_handle is None:
+            return None, "q2dash did not return a live preview session handle"
+        self._live_preview = {"key": key, "handle": new_handle}
+        return int(new_handle), None
+
+    def live_preview_document(
+        self,
+        dashboard: Dashboard,
+        headers: dict[str, str] | None = None,
+        session_token: str | None = None,
+    ) -> dict[str, Any]:
+        handle, error = self._live_session(dashboard, headers, session_token)
+        if error or handle is None:
+            return {"ok": False, "error": error or "live preview unavailable"}
+        metadata = self.bridge.live_metadata(handle)
+        if not metadata.get("ok"):
+            return {"ok": False, "error": str(metadata.get("error") or "live preview metadata failed")}
+        rendered = self.bridge.live_render(handle)
+        if not rendered.get("ok"):
+            return {"ok": False, "error": str(rendered.get("error") or "live preview render failed")}
+        state = self.bridge.live_state(handle)
+        if not state.get("ok"):
+            return {"ok": False, "error": str(state.get("error") or "live preview state failed")}
+        return {
+            "ok": True,
+            "html": str(rendered.get("html") or ""),
+            "metadata": metadata,
+            "state": state,
+        }
+
+    def live_preview_event(
+        self,
+        dashboard: Dashboard,
+        event: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        session_token: str | None = None,
+    ) -> dict[str, Any]:
+        handle, error = self._live_session(dashboard, headers, session_token)
+        if error or handle is None:
+            return {"ok": False, "error": error or "live preview unavailable"}
+        return self.bridge.live_event(handle, event)
 
     def _system_prompt(self, dashboard: Dashboard, catalog: CatalogService, source: DataSourceConfig) -> str:
         directory: list[dict[str, Any]] = []
