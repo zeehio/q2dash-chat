@@ -14,6 +14,8 @@ from . import suggestions as suggestions_mod
 from .livepreview import render_live_preview_document
 from .models import Dashboard
 from .service import ChatService
+from .sources import source_dialect
+from .welcome import build_welcome
 
 UNDO_LIMIT = 50
 UNDO_BURST_SECONDS = 1.5
@@ -234,6 +236,8 @@ class EditorSession:
         self._persist_timer: threading.Timer | None = None
         self.preview_cache: dict[str, Any] = {"key": None, "html": None, "error": None, "id": None}
         self.last_created_selection: dict[str, Any] | None = None
+        self.welcome_cache: dict[str, Any] | None = None
+        self.welcome_key: tuple[Any, ...] | None = None
 
     # ------------------------------------------------------------------
     # Dashboard loading / syncing
@@ -263,6 +267,8 @@ class EditorSession:
             self.redo_stack = []
             self.active_tab = "main"
             self.last_suggest_fp = ""
+            self.welcome_cache = None
+            self.welcome_key = None
             return
         dashboard = self.service.get_dashboard(dashboard_id, self.user)
         self.dashboard = dashboard
@@ -283,6 +289,8 @@ class EditorSession:
         self.error = ""
         self.preview_cache = {"key": None, "html": None, "error": None, "id": None}
         self.last_created_selection = None
+        self.welcome_cache = None
+        self.welcome_key = None
         self.list_dashboards()
 
     def _sync_from_store(self) -> None:
@@ -1222,6 +1230,50 @@ class EditorSession:
         self.status = f"Editors: {', '.join(updated.editors) or 'none'}"
 
     # ------------------------------------------------------------------
+    # Initial assistant welcome
+    # ------------------------------------------------------------------
+    def _welcome_payload(self) -> dict[str, Any] | None:
+        """Initial assistant message for an empty conversation.
+
+        Lists available tables and suggests dashboard topics from the current
+        dashboard title/theme (or generic topics when there is none).
+        """
+        if self.dashboard is None or self.messages:
+            return None
+        view = self.inspect.get("dashboard") or {}
+        title = str(view.get("title") or "").strip()
+        subtitle = str(view.get("subtitle") or "").strip()
+        key = (self.dashboard.id, self.dashboard.data_source, title, subtitle)
+        if self.welcome_cache is not None and self.welcome_key == key:
+            return self.welcome_cache
+        try:
+            source = self.service._source_for(self.dashboard)
+            token = self.service._viewer_token(source, self.headers, self.session_token)
+            catalog = self.service.catalog_factory(source, token or "")
+            payload = build_welcome(
+                catalog,
+                title=title,
+                subtitle=subtitle,
+                dialect=source_dialect(source),
+            )
+        except Exception as exc:
+            message = str(exc)[:240]
+            payload = {
+                "greeting": (
+                    f"I couldn't list the available tables right now ({message}). Tell me what domain or data you "
+                    "want to explore and I can inspect the source once it is reachable."
+                ),
+                "title": None,
+                "tables": [],
+                "related": [],
+                "suggestions": ["Describe the domain you want to explore, for example sales, customers or orders."],
+                "note": "",
+            }
+        self.welcome_key = key
+        self.welcome_cache = payload
+        return payload
+
+    # ------------------------------------------------------------------
     # Preview
     # ------------------------------------------------------------------
     def _preview_mode_label(self) -> str:
@@ -1370,6 +1422,7 @@ class EditorSession:
             "preview_mode": self.preview_mode,
             "suggestions": suggestions,
             "messages": messages,
+            "welcome": self._welcome_payload(),
             "can_undo": bool(self.undo_stack),
             "can_redo": bool(self.redo_stack),
             "error": self.error,

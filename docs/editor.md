@@ -294,6 +294,24 @@ region»”) with a clear button.
 - A Creation Intent is shown in the same place as a chip, but it is not yet a
   Component Focus because the component does not exist yet.
 
+### 7.1 Initial assistant message
+
+When a dashboard's conversation is empty, the first assistant message is built
+from the dashboard's data source catalog and current title/theme:
+
+- It lists the available tables (bounded, with a note when truncated).
+- It derives theme tokens from the dashboard title and subtitle. When there is
+  a meaningful title/theme, it scores available tables by matches against table
+  names, column names and descriptions and shows the related tables.
+- It suggests concrete starter topics from table columns (likely measures,
+  dimensions and dates), preferring related tables and columns matching the
+  theme. If the dashboard has no title or theme (empty or generic title such
+  as "Dashboard"/"Untitled"), it suggests generic topics from the available
+  tables instead.
+- Clicking a suggestion fills the chat composer without sending it.
+- If the catalog cannot be listed (for example missing credentials), the
+  message explains that and still asks the user what domain to explore.
+
 ## 8. Interaction suggestions
 
 An **Interaction Suggestion** is a validated, optional proposal to connect

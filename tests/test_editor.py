@@ -20,6 +20,34 @@ class FakeCatalog:
     def directory_summary(self):
         return [{"catalog": "main", "schemas": ["main"]}]
 
+    def catalogs(self):
+        return ["main"]
+
+    def schemas(self, catalog):
+        return ["main"] if catalog == "main" else []
+
+    def tables(self, catalog, schema):
+        if catalog == "main" and schema == "main":
+            return ["sales", "customers"]
+        return []
+
+    def describe(self, full_name, detailed=False):
+        table = str(full_name).split(".")[-1]
+        columns = {
+            "sales": [
+                {"name": "region", "type": "TEXT"},
+                {"name": "category", "type": "TEXT"},
+                {"name": "revenue", "type": "REAL"},
+                {"name": "sale_date", "type": "DATE"},
+            ],
+            "customers": [
+                {"name": "customer_id", "type": "INTEGER"},
+                {"name": "name", "type": "TEXT"},
+                {"name": "region", "type": "TEXT"},
+            ],
+        }.get(table, [])
+        return {"full_name": full_name, "table": table, "columns": columns}
+
     def compact(self, full_name):
         return {"full_name": full_name, "columns": []}
 
@@ -511,6 +539,60 @@ class EditorPreviewTests(unittest.TestCase):
             "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
             "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/s.sqlite", "auth": "env"}}),
         }).max_tool_rounds, 24)
+
+
+class EditorWelcomeTests(EditorTestBase):
+    def test_welcome_lists_tables_related_tables_and_suggestions(self):
+        self.set_qmd(RICH_QMD.replace('title: "Local Sales Explorer"', 'title: "Revenue overview"'))
+        welcome = self.editor.state()["welcome"]
+        self.assertIsNotNone(welcome)
+        self.assertIn("main.sales", welcome["tables"])
+        self.assertIn("main.customers", welcome["tables"])
+        self.assertIn("main.sales", welcome["related"])
+        self.assertNotIn("main.customers", welcome["related"])
+        self.assertTrue(welcome["suggestions"])
+        self.assertTrue(any("sales" in item.lower() for item in welcome["suggestions"]))
+        self.assertIn("Revenue overview", welcome["greeting"])
+
+    def test_welcome_without_title_suggests_topics(self):
+        qmd = "\n".join(
+            line for line in RICH_QMD.splitlines()
+            if not line.startswith("title:") and not line.startswith("subtitle:")
+        )
+        self.set_qmd(qmd)
+        welcome = self.editor.state()["welcome"]
+        self.assertIsNotNone(welcome)
+        self.assertIsNone(welcome["title"])
+        self.assertEqual(welcome["related"], [])
+        self.assertIn("main.sales", welcome["tables"])
+        self.assertTrue(welcome["suggestions"])
+        self.assertIn("no title or theme", welcome["greeting"])
+
+    def test_generic_title_counts_as_no_theme(self):
+        self.set_qmd(RICH_QMD.replace('title: "Local Sales Explorer"', 'title: "Dashboard"'))
+        welcome = self.editor.state()["welcome"]
+        self.assertIsNone(welcome["title"])
+        self.assertIn("no title or theme", welcome["greeting"])
+        self.assertTrue(welcome["suggestions"])
+
+    def test_welcome_disappears_once_conversation_starts(self):
+        self.assertIsNotNone(self.editor.state()["welcome"])
+        self.handler.responses = [LlmResponse(content="Hello.")]
+        result = self.editor.handle({"action": "chat", "text": "hi"})
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(self.editor.state()["welcome"])
+
+    def test_welcome_falls_back_when_catalog_is_unavailable(self):
+        from q2dash_chat.welcome import build_welcome
+
+        class BrokenCatalog:
+            def catalogs(self):
+                raise RuntimeError("source unavailable")
+
+        welcome = build_welcome(BrokenCatalog(), title="Sales", dialect="sqlite")
+        self.assertIn("couldn't list", welcome["greeting"])
+        self.assertEqual(welcome["tables"], [])
+        self.assertTrue(welcome["suggestions"])
 
 
 class EditorSuggestionTests(EditorTestBase):

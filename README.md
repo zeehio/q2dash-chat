@@ -51,6 +51,12 @@ and can export a Shiny bundle to a folder for another process to publish.
   the assistant its path/id, kind, title, QMD fragment and related
   model/metric/input/selection definitions. Ambiguous requests target that
   component; clearing the chip returns to dashboard-wide requests.
+- **Initial suggestions**: for an empty conversation, the assistant's first
+  message lists the source's available tables, matches tables/columns to the
+  dashboard title/subtitle (showing related tables), and proposes starter
+  topics from their likely measures, dimensions and dates. If the dashboard has
+  no title or theme, it suggests generic dashboard topics from the available
+  tables; clicking a suggestion fills the chat composer.
 - **Interaction suggestions**: structural changes and the **Suggest
   interactions** action produce up to three validated proposals (input filters
   and click/row-click cross-filters) as Apply/Dismiss cards. Apply is atomic and
@@ -179,9 +185,10 @@ Connect admin, persistence and role notes.
 ## Repository layout
 
 - `q2dash_chat/` — Shiny app wiring (`app.py`), editor session and commit
-  pipeline (`editor.py`), interaction suggestions (`suggestions.py`),
-  SQL/Databricks stores, source registry/catalog, LLM providers,
-  publisher/exporter, tool runtime and chat loop.
+  pipeline (`editor.py`), initial table/theme suggestions (`welcome.py`),
+  interaction suggestions (`suggestions.py`), SQL/Databricks stores, source
+  registry/catalog, LLM providers, publisher/exporter, tool runtime and chat
+  loop.
 - `q2dash_chat/assets/` — inlined editor CSS/JS, Canvas iframe bridge and the
   CodeMirror 6 bundle (no CDN or Node build needed at runtime).
 - `app.py` — entrypoint (`shiny run app.py` or Connect).

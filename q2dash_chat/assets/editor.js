@@ -733,6 +733,50 @@
     }
   }
 
+  function appendCodeList(host, values) {
+    (values || []).forEach(function (value, index) {
+      if (index) host.appendChild(document.createTextNode(", "));
+      host.appendChild(el("code", "", value));
+    });
+  }
+
+  function renderWelcome(box, welcome) {
+    var card = el("div", "msg assistant q2-welcome");
+    if (welcome.greeting) card.appendChild(el("div", "q2-welcome-greeting", welcome.greeting));
+    if (Array.isArray(welcome.tables) && welcome.tables.length) {
+      var tables = el("div", "q2-welcome-tables");
+      tables.appendChild(el("strong", "", "Available tables: "));
+      appendCodeList(tables, welcome.tables);
+      if (welcome.note) tables.appendChild(el("span", "q2-muted", " " + welcome.note));
+      card.appendChild(tables);
+    }
+    if (Array.isArray(welcome.related) && welcome.related.length) {
+      var related = el("div", "q2-welcome-related");
+      related.appendChild(el("strong", "", "Related to this dashboard: "));
+      appendCodeList(related, welcome.related);
+      card.appendChild(related);
+    }
+    if (Array.isArray(welcome.suggestions) && welcome.suggestions.length) {
+      card.appendChild(el("div", "q2-welcome-heading", "Suggestions to start:"));
+      var list = el("div", "q2-welcome-suggestions");
+      welcome.suggestions.forEach(function (text) {
+        var btn = el("button", "q2-suggestion-chip", text);
+        btn.type = "button";
+        btn.title = "Use this suggestion";
+        btn.addEventListener("click", function () {
+          var input = $("q2-chat-input");
+          if (!input) return;
+          input.value = text;
+          input.focus();
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        list.appendChild(btn);
+      });
+      card.appendChild(list);
+    }
+    box.appendChild(card);
+  }
+
   function renderMessages() {
     var box = $("q2-chat-messages");
     if (!box || !S) return;
@@ -740,7 +784,8 @@
     box.innerHTML = "";
     var messages = S.messages || [];
     if (!messages.length) {
-      box.appendChild(el("div", "msg assistant", "Start by describing the dashboard you want, or ask me to inspect a table."));
+      if (S.welcome) renderWelcome(box, S.welcome);
+      else box.appendChild(el("div", "msg assistant", "Start by describing the dashboard you want, or ask me to inspect a table."));
     }
     messages.forEach(function (m) {
       if (m.role === "tool") {

@@ -104,6 +104,14 @@ body>div.container-fluid,.container-fluid{padding:0!important;margin:0!important
 .msg.user{background:#e6f2fa;margin-left:12%;}
 .msg.assistant{background:#f4f6f8;margin-right:6%;}
 .msg.tool{font:11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#5c6b7a;border-left:3px solid #b9d3e6;padding:3px 8px;background:transparent;max-height:130px;overflow:auto;}
+.msg.q2-welcome{background:#f7fbff;border:1px solid #d5e6f7;margin-right:0;white-space:normal;}
+.q2-welcome-greeting{margin-bottom:6px;line-height:1.45;}
+.q2-welcome-tables,.q2-welcome-related{font-size:12px;color:#31506a;margin:4px 0;line-height:1.65;}
+.q2-welcome code{font:11.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#e7f0f9;border-radius:4px;padding:1px 4px;color:#173654;white-space:nowrap;}
+.q2-welcome-heading{font-weight:600;margin:8px 0 4px;font-size:12.5px;}
+.q2-welcome-suggestions{display:flex;flex-direction:column;gap:4px;}
+.q2-suggestion-chip{text-align:left;border:1px solid #b9d3ee;background:#fff;color:#173654;border-radius:7px;padding:5px 8px;font:12px/1.4 system-ui,-apple-system,sans-serif;cursor:pointer;}
+.q2-suggestion-chip:hover{background:#e8f1fb;border-color:#8bb6e8;}
 .q2-suggestions{padding:0 10px;display:flex;flex-direction:column;gap:6px;max-height:42%;overflow:auto;}
 .q2-suggestion{border:1px solid #b9d3ee;background:#f7fbff;border-radius:10px;padding:8px 9px;font-size:12.5px;}
 .q2-suggestion.stale{opacity:.68;border-color:var(--q2-line);background:#f8fafc;}

@@ -109,6 +109,16 @@ Shiny custom messages in `app.py`; the browser client lives in
   Plot, Table, KPI and Input start a **Creation Intent** in chat with no
   placeholder QMD. The assistant creates the needed model/metric/input and
   component in one turn using q2dash studio operations.
+- **Initial suggestions**: when a dashboard has no chat messages,
+  `EditorSession._welcome_payload` calls `build_welcome` in
+  `q2dash_chat/welcome.py` with the dashboard's catalog service. It lists
+  available tables, matches table/column/description names against the
+  dashboard title/subtitle tokens to find related tables, and generates
+  starter topics from likely numeric measures, categorical dimensions and date
+  columns; generic titles or missing titles fall back to topics from the first
+  available tables. The payload is cached per dashboard/title/subtitle and
+  rendered as the initial assistant card (suggestion buttons fill the chat
+  composer).
 - **Focused chat**: selecting a component or input sets a visible Component
   Focus chip and adds its identity, source fragment and linked model, metric,
   input, dimension and selection definitions to the LLM context. The prompt is
@@ -224,10 +234,11 @@ rendering engine.
 
 ## Extension points
 
-- `EditorSession` (`editor.py`), `suggest_interactions` (`suggestions.py`) and
-  the inlined browser assets in `q2dash_chat/assets/`: editor state/commit
-  pipeline, interaction suggestions and the code/QMD UI (CodeMirror bundle and
-  Canvas iframe bridge).
+- `EditorSession` (`editor.py`), `build_welcome` (`welcome.py`),
+  `suggest_interactions` (`suggestions.py`) and the inlined browser assets in
+  `q2dash_chat/assets/`: editor state/commit pipeline, initial table/theme
+  suggestions, interaction suggestions and the code/QMD UI (CodeMirror bundle
+  and Canvas iframe bridge).
 - `WorkspaceStore` (`storage.py`): `SqlAppStore`, `DatabricksStore`; `MemoryStore`
   and `LocalStore` are test helpers.
 - `CatalogClient` (`sqlcatalog.py` / `databricks.py`): SQLAlchemy Inspector and
