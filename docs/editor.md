@@ -1,0 +1,484 @@
+# Dashboard editor and focused chat
+
+Status: **agreed design specification**. The current app code is being migrated
+to this design; see [ADR 0008](adr/0008-qmd-first-canvas-editor.md) and
+[ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md).
+
+This document is the behaviour specification for the q2dash-chat editor: the
+layout, the QMD-first Canvas, the QMD source panel, adding and arranging
+components and tabs, chat focus, interaction suggestions, draft persistence,
+undo and conflict handling. The domain vocabulary is in
+[`GLOSSARY.md`](../GLOSSARY.md).
+
+## 1. Principles
+
+- The **Working Draft** is the QMD text of the dashboard and the single editable
+  state. There is no separate visual document model.
+- The **Canvas**, the QMD source panel and the chat are views over the Working
+  Draft. The Canvas renders the real dashboard; it does not own a second copy
+  of component state.
+- Every change from any surface goes through one server-side commit pipeline:
+  Canvas operations, QMD text edits, chat tool calls, suggestion applications,
+  clone/delete/move and tab changes. The pipeline validates, checks the Draft
+  Revision, updates the Working Draft, records undo, persists the draft and
+  invalidates the render cache.
+- Visual edits use q2dash studio operations (`qmd_apply_operation`) where one
+  exists. Text edits replace the validated Working Draft. Both are committed
+  the same way.
+- **Save** remains explicit and creates an immutable **Saved Version**. Working
+  Draft changes never create versions automatically.
+- **Live Preview** and **Sample Preview** remain the two Preview Data Modes of
+  the single Canvas.
+
+## 2. Layout
+
+### Desktop
+
+- **Top bar**
+  - Current dashboard name and state (draft / saved / published, plus an
+    unsaved-changes indicator).
+  - **Save**.
+  - **Publish** when `Q2DASH_PUBLISHER=connect`, otherwise **Export bundle**
+    (disabled when `Q2DASH_EXPORT_DIR` is unset).
+  - **Preview data** switch: Live / Sample.
+  - Dashboard management menu: editors and delete dashboard.
+- **Left rail**
+  - Dashboard list and create-dashboard control. The data-source selector is
+    shown only at creation and only when more than one source is configured, as
+    before.
+- **Centre workspace**
+  - Canvas toolbar: `+ Add` menu, **Edit / Interact** toggle, and the tab bar
+    in Edit Mode.
+  - The Canvas: the only dashboard render/preview iframe.
+  - Below the Canvas: a collapsible QMD source panel with one editor showing
+    the complete Working Draft with visible line numbers.
+- **Right sidebar**
+  - Chat transcript and tool traces.
+  - The active **Component Focus** chip or **Creation Intent** chip, with a
+    clear button.
+  - Chat composer, **Suggest interactions** action and Send.
+
+### Narrow screens
+
+The app is desktop-first. On narrow viewports the chat sidebar becomes a
+drawer opened by a button, the left rail becomes a menu, the QMD panel is
+collapsible, and the editable Canvas keeps a desktop minimum width with
+horizontal scrolling so the 12-column grid and `col`/`row`/`w`/`h` coordinates
+stay valid. Viewing and chatting work on mobile; fine visual editing is not a
+v1 promise for touch screens.
+
+## 3. State and commit pipeline
+
+Server-side session state for the open dashboard includes:
+
+- the Working Draft and its **Draft Revision** token;
+- the last successfully rendered QMD, kept when the draft has render errors;
+- Canvas mode, Preview Data Mode, active tab and the selected target
+  (Component Focus, Input or Creation Intent);
+- local pending buffers for the QMD editor and the inline markdown editor;
+- the per-dashboard undo/redo stack.
+
+A commit accepts a proposal plus the base Draft Revision:
+
+1. **Revision check**: reject the proposal if the base revision is not the
+   current revision. Nothing is overwritten.
+2. **Apply**: run the q2dash studio operation, or take the proposed QMD text.
+3. **Parse**: inspect/parse with q2dash. Text that does not parse is not
+   committed. Semantic or schema diagnostics are returned while the Canvas
+   keeps the last successful render until the draft renders again.
+4. **Commit**: replace the Working Draft, advance the Draft Revision, record
+   the change in undo (grouped as described in section 10), schedule Working
+   Draft persistence, and invalidate the render cache.
+5. **Project**: refresh `qmd_inspect` data (component metadata and source
+   spans) and re-render the Canvas; re-resolve the current selection by
+   identity before highlighting or jumping in the QMD panel.
+
+All mutations, including chat tool calls, suggestion applications, undo/redo
+and canvas operations, pass through this pipeline and the same serialized
+mutation queue.
+
+## 4. Canvas modes, selection and click behaviour
+
+- The Canvas opens in **Edit Mode** by default. The chosen mode is remembered
+  for the session; switching dashboards does not reset the default to
+  Interact.
+- **Edit Mode** intercepts clicks on grid items and sidebar inputs for
+  selection and shows move/resize handles. **Interact Mode** disables editing
+  overlays so inputs, tabs and component selections drive the dashboard
+  normally.
+- At most one target is selected. Selection is tracked by the component `id`
+  when one exists (`plot`, `table`, `kpi`), by input name for inputs, and by
+  layout path only as a fallback (for example markdown cards without an id).
+  Paths and line numbers are always re-resolved after a commit because they
+  are positional.
+
+### Single click in Edit Mode
+
+| Target | What happens |
+| --- | --- |
+| Markdown card | Selects the card, sets Component Focus, opens the inline markdown editor with keyboard focus, and scrolls/highlights the markdown block in the QMD panel. |
+| Plot or table | Selects the component, sets Component Focus in the chat and jumps/highlights the ggsql block in the QMD panel. Keyboard focus is not moved. |
+| KPI | Selects the KPI, sets Component Focus (including the linked metric definition) and jumps/highlights its `.kpi` block in the QMD panel. Keyboard focus is not moved. |
+| Sidebar input | Selects the parameter, sets Component Focus (including the `params.<name>` definition) and jumps/highlights `params.<name>` in the QMD frontmatter. The `.input` placeholder stays part of the context. |
+| Component just created from a Creation Intent | After it is committed, it is selected and keyboard focus moves to the chat composer, except for markdown, whose inline editor takes focus. |
+
+- The QMD panel opens automatically when a selection needs to show code.
+- `Esc`, or a click on empty canvas space, clears the selection and the chat
+  focus chip. When the inline markdown editor is open, `Esc` applies to that
+  editor first.
+- Switching to a tab that does not contain the selected target clears the
+  selection.
+- Switching to Interact Mode leaves the Component Focus chip unchanged, but
+  edit handles and click interception are off until Edit Mode is restored.
+
+### Selection bar
+
+A compact bar for the selected component or input offers only:
+
+- **Go to code**: focuses the QMD panel at the target's block.
+- **Move to tab…**: lists the dashboard's tabs and moves the target to the
+  chosen tab.
+- **Clone**: duplicates the target in the same tab, placed next to the
+  original using q2dash's push-down placement. The clone gets a new unique id
+  (or parameter name for inputs), a copy title/label, and keeps the same
+  query, model/metric references, markdown or parameter settings. Cloning an
+  input creates the new `params.<name>` definition and its sidebar placeholder.
+  Clone is one undo step.
+- **Delete**: removes the component with `delete_item`, or the input with
+  `delete_param` (including its placeholder). It asks for confirmation, names
+  the target, and is undoable.
+
+Plot/table/KPI titles and a KPI's metric definition are edited through the chat
+or the QMD panel, not through an inline form.
+
+## 5. Adding components and definitions
+
+### Palette
+
+`+ Add` in the Canvas toolbar opens a compact menu with **Markdown**, **Plot**,
+**Table**, **KPI** and **Input**. Clicking a menu entry adds or starts creating
+that item. Drag-and-drop from the palette is not part of v1.
+
+### Markdown
+
+Choosing Markdown inserts a new markdown card in the active tab and opens the
+inline markdown editor immediately.
+
+### Creation Intents
+
+Choosing Plot, Table, KPI or Input opens a **Creation Intent** in the chat: the
+composer shows a chip such as “Creating: plot” and takes keyboard focus. It
+does not insert a provisional component and does not send a message by itself.
+
+- Nothing changes in the QMD until the user describes what they want.
+- The intent can be cancelled with the chip's clear button or `Esc` before
+  sending.
+- On the first user message, the assistant creates everything needed in one
+  turn, using q2dash studio operations, and adds the component to the active
+  tab. After the commit, the component is selected and the chat focus becomes
+  that component; the Creation Intent chip is cleared.
+- If the user selects another component or clears the chip, the Creation
+  Intent is cancelled.
+
+### Models, metrics and inputs created through chat
+
+- **Plot or table**: the assistant may reuse an existing model or create a new
+  one with `upsert_model`, then write the component query using
+  `{{models.<name>}}`. Its reply says which model it created or reused. There
+  is no model wizard or form in v1; the model is visible in the QMD frontmatter
+  and editable through chat or the QMD panel.
+- **KPI**: the assistant may reuse an existing metric or create a new model
+  and/or metric with `upsert_metric`, then add the `.kpi` card. There is no
+  bespoke KPI or metric form in v1. Editing an existing KPI goes through its
+  Component Focus or the QMD panel.
+- **Input**: the assistant creates or updates the parameter definition and its
+  `.input` placeholder with `upsert_param`. All q2dash parameter types are
+  supported through the chat and QMD panel.
+
+## 6. Editing surfaces
+
+### 6.1 Inline markdown editor
+
+- Editing is on **markdown source**, not a rich-text `contenteditable`. A
+  small floating monospace editor opens over the markdown card and the QMD
+  panel scrolls/highlights the matching block.
+- It saves only with **Save** or Cmd/Ctrl+Enter, committing with `update_item`
+  (`markdown`), updating the Working Draft, the QMD panel and the Canvas.
+- **Cancel** or `Esc` cancels; if there are unsaved changes, confirmation is
+  asked first.
+- Clicking outside the editor neither saves nor closes it.
+
+### 6.2 QMD source panel
+
+- One panel, one tab: the complete QMD, always with visible line numbers,
+  using CodeMirror 6 with Markdown/YAML/ggsql highlighting.
+- It is collapsible; selecting a component opens it when needed and
+  scrolls/highlights the component's block. The panel does not replace the
+  text selection while the user is typing.
+- Text edits are committed after a debounce of about 500 ms. Cmd/Ctrl+Enter
+  applies immediately. Text that does not parse is not committed; the Canvas
+  keeps the last valid render, diagnostics are shown, and the local text stays
+  in the editor.
+- When another surface commits a change and the QMD editor has no local pending
+  text, the editor reloads the new QMD silently using minimal patches so the
+  cursor and scroll position are preserved.
+- When another surface commits a change while the QMD editor has local pending
+  text, the local text is kept, its commit is rejected, and a conflict banner
+  offers **Reload draft** (discards local text) or **Copy my text**. Nothing is
+  overwritten or merged automatically.
+
+### 6.3 Tabs
+
+In Edit Mode the Canvas shows a tab bar with the dashboard's tabs and a `+`
+control.
+
+- `+` creates a new tab with an automatic id (`tab`, made unique by q2dash)
+  and title `Tab N`, and switches to it.
+- Adding the first tab to a dashboard with an implicit page converts the
+  current page into the first tab and keeps its components, then adds the new
+  empty tab.
+- Double-clicking a tab title renames the title only; its `id` stays stable.
+  Changing a tab `id` is possible only through the QMD panel or chat.
+- Tabs reorder by dragging; the tab context menu also offers **Rename**, **Move
+  left**, **Move right** and **Delete** for keyboard and non-pointer use.
+- Deleting a tab that contains components asks for confirmation; the last
+  remaining tab can never be deleted.
+- The operations are `add_tab`, `rename_tab`, `reorder_tab` and `delete_tab`.
+
+Moving a component or input to another tab:
+
+- Drag it onto a tab title (hovering about 500 ms activates that tab), or use
+  **Move to tab…** from the selection bar.
+- On drop/selection the target is appended to the end of the destination tab,
+  keeping its width and height; it can then be repositioned there.
+- This uses `move_item`.
+
+### 6.4 Moving and resizing
+
+- In Edit Mode each grid item gets a drag handle and a resize handle rendered
+  by the Canvas overlay. Pointer events on handles do not trigger dashboard
+  selection events.
+- While dragging, a snapped placeholder shows the target placement on the
+  12-column grid (48 px rows, 16 px gaps). On drop, the new `col`, `row`, `w`
+  and `h` are committed with `update_item`; q2dash applies its push-down
+  collision rule. A failed commit restores the previous placement and shows
+  diagnostics.
+- Moves and resizes stay within the active tab's grid. Cross-tab moves use the
+  tab drop target or **Move to tab…** rather than a live grid ghost.
+- A numeric placement inspector and keyboard nudging are deferred beyond v1.
+
+## 7. Focused chat
+
+Selecting a component or input in Edit Mode automatically sets its **Component
+Focus** in the chat, shown as a visible chip (for example “Editing: plot «By
+region»”) with a clear button.
+
+- The assistant receives the target's layout path, stable id/name, kind and
+  title (when present), its QMD source fragment, and the definitions it relates
+  to: models, metrics, inputs/params, dimensions and selections. For a KPI the
+  linked metric definition is included; for an input its `params.<name>`
+  definition and placeholder are included. The context is bounded; the full
+  Working Draft is available through the existing dashboard inspection tool.
+- With a Component Focus chip, ambiguous requests (“change its colour”, “make
+  it a table”) apply to that target, and the assistant prefers operations
+  addressed to its exact id/path. If satisfying the request requires changing
+  a shared model, metric, parameter or selection, the assistant says so.
+- Without a chip, the chat works on the dashboard as a whole.
+- The focus survives commits and chat edits: the target is re-resolved by
+  identity and its chip/context refreshed. It changes when the user selects
+  another target and is cleared with the chip's clear button, `Esc` or a click
+  on empty canvas space.
+- A Creation Intent is shown in the same place as a chip, but it is not yet a
+  Component Focus because the component does not exist yet.
+
+## 8. Interaction suggestions
+
+An **Interaction Suggestion** is a validated, optional proposal to connect
+existing pieces of the dashboard. It never mutates the Working Draft while
+being generated.
+
+### Trigger
+
+- After any committed structural change (creating, deleting or cloning
+  components, inputs or models), including the chat turn that ends a Creation
+  Intent.
+- When the user presses **Suggest interactions** in the chat area.
+- Never while typing in the QMD or inline markdown editor and never on every
+  render or chat message.
+- Only when at least two related pieces exist, for example a sidebar input not
+  used by any model, or two plots/tables sharing a dimension. Repeated
+  suggestions are deduplicated until the structure changes.
+
+The trigger is deterministic; the suggestion pass may use the LLM with the
+component/input/dimension summary, model definitions and `profile_table`
+results, but it only produces proposals.
+
+### Scope in v1
+
+- Connect an existing input/parameter to models that do not use it yet.
+- Add click/brush selections between plots or tables and models (and their
+  KPIs) that share a dimension.
+- Adjust existing `filter_by`, `self` and reset settings.
+- At most three suggestions per pass.
+- Do not propose new inputs or models unless the user explicitly asks for
+  them.
+
+### Presentation and application
+
+- Suggestions appear as a card in the chat with a summary of the exact changes
+  (`params`, selections, `filter_by`, affected components/models) and two
+  actions: **Apply** and **Dismiss**.
+- Each suggestion is validated with q2dash before the card is shown. **Apply**
+  runs all its operations atomically as one undo step; **Dismiss** leaves the
+  Working Draft unchanged.
+- Suggestions are never applied automatically and are never mixed into the
+  normal assistant reply text.
+- **Apply** carries the Draft Revision from when the card was generated; if
+  the draft changed meanwhile, the card becomes stale and is not applied.
+
+## 9. Draft persistence, Save, Publish and Export
+
+- Every committed change from any surface updates the Working Draft in the App
+  Backend with a debounce of about 1 second. It does not create a Saved
+  Version. Reloading the app recovers the latest committed Working Draft.
+- **Save** is explicit and writes an immutable Saved Version to App Files and
+  updates `current_version`.
+- **Publish** (Connect only) and **Export bundle** keep their current behaviour:
+  they save first (creating a version) and then build/deploy or write the
+  bundle.
+
+### Pending local edits before an action
+
+Before **Save**, **Publish**, **Export bundle**, sending a chat message, or
+switching dashboards:
+
+- Valid pending QMD editor changes are flushed first (the same commit as
+  Cmd/Ctrl+Enter).
+- A local QMD buffer that does not parse/commit, or an inline markdown editor
+  with unsaved changes, blocks the action with a clear notice. The user must
+  fix/cancel the inline editor or discard the invalid text; the app never
+  silently operates on an older QMD than the one on screen.
+- Leaving a dashboard with invalid local changes asks for confirmation before
+  discarding them. A dirty inline markdown editor must be saved or cancelled
+  first.
+
+## 10. Undo and redo
+
+- One unified snapshot stack per dashboard session, not shared between users.
+  It covers QMD editor edits, Canvas operations, clone/delete/move/tab
+  changes, chat tool operations and applied suggestions.
+- Each committed change is one step, with these groupings:
+  - QMD editor typing is grouped per burst: edits coalesce until about 1.5 s
+    of pause, a change of block, blur, or an explicit Cmd/Ctrl+Enter apply.
+  - Each Canvas operation, tab operation, clone/delete/move, or applied
+    suggestion is one step.
+  - A chat turn that changes the QMD is one step (several tool operations in
+    the same turn coalesce). A chat turn with no QMD change creates no step.
+- **Undo** reverts only the Working Draft; chat messages and tool traces are
+  kept as the audit log.
+- Redo is cleared by a new commit. The stack is bounded (50 steps), resets when
+  switching dashboards, and is not cleared by Save.
+- Undo and redo are commits too: they carry a base Draft Revision and go
+  through the same queue and conflict checks as any other change.
+
+## 11. Revisions and conflicts
+
+- Each dashboard has one monotonic **Draft Revision** (or equivalent content
+  token) for its Working Draft and one serialized mutation queue.
+- Every commit includes the base revision it was computed from. If the current
+  revision is newer, the commit is rejected without overwriting, and the
+  surface reloads/re-syncs or shows the conflict banner.
+- This covers queued input events while a chat turn is running, multiple
+  browser tabs and multiple editors of the same dashboard. There is no
+  automatic merge and no CRDT in v1.
+- Chat tool operations, suggestion applications and undo/redo all run through
+  the same queue, so a chat turn and a user edit cannot interleave silently.
+
+## 12. Keyboard shortcuts
+
+| Action | Shortcut | Context |
+| --- | --- | --- |
+| Apply QMD text now / save inline markdown | Cmd/Ctrl+Enter | QMD panel or inline markdown editor |
+| Cancel inline markdown editor (confirm if dirty) | Esc | Inline markdown editor |
+| Clear selection and chat focus, or cancel Creation Intent | Esc | Canvas/chat when no inline editor is open |
+| Undo / redo last unified step | Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z (Ctrl+Y) | App-wide |
+| Save | Cmd/Ctrl+S | App-wide (intercepts the browser save dialog) |
+
+## 13. Out of scope for v1
+
+- Rich-text (`contenteditable`) markdown editing; markdown source is edited.
+- Dragging components from the palette (the `+ Add` menu adds by click).
+- A second code-panel tab or a separate component-only code view; there is one
+  full-QMD editor.
+- Inline forms or wizards for KPIs, metrics, models, inputs, titles, or
+  numeric placement fields.
+- Multi-select, cross-tab live grid ghosts, changing a tab `id` from the UI,
+  and keyboard nudging.
+- Real-time co-editing, CRDTs or automatic merge of concurrent edits.
+- Automatic version creation; only explicit Save creates versions.
+- Touch-first fine editing on narrow screens.
+- Interaction suggestions that invent new inputs or models without an explicit
+  request.
+
+## 14. Acceptance criteria
+
+1. **Single source of truth**: editing the QMD panel and editing via the Canvas
+   both update `Working Draft`, the other view and the rendered Canvas through
+   the same commit path; there is no separate visual state to drift.
+2. **Line jump**: clicking a plot/table in Edit Mode opens/highlights its ggsql
+   block in the QMD panel; clicking a KPI highlights its `.kpi` block; clicking
+   a sidebar input highlights `params.<name>` in frontmatter; clicking markdown
+   highlights its markdown block and opens the inline editor.
+3. **Markdown inline editing**: Save/Cmd+Enter updates QMD and Canvas; Cancel/Esc
+   leaves them unchanged (confirming if dirty); clicking outside does nothing.
+4. **QMD debounce and errors**: valid QMD edits apply after the debounce and
+   Cmd+Enter applies immediately; unparseable text is not committed, the Canvas
+   keeps the last valid render, and diagnostics are visible.
+5. **Add Markdown**: choosing Markdown inserts a card and opens the inline
+   editor with keyboard focus.
+6. **Creation Intents**: choosing Plot, Table, KPI or Input sets a visible
+   intent chip, changes no QMD, and sends nothing; the first user message
+   creates the required model/metric/input and component in one turn, selects
+   the component and replaces the intent with Component Focus.
+7. **Models and KPIs**: creating a plot/table reuses or creates a model with
+   `upsert_model` and references `{{models.<name>}}`, and the reply names the
+   model; creating/editing a KPI goes through its metric definition with no
+   bespoke form.
+8. **Chat focus**: selecting a component/input shows the focus chip with the
+   right target and context, updates QMD, and survives chat edits; clearing
+   the chip returns the chat to dashboard-wide requests; a newly created
+   intent component moves keyboard focus to chat.
+9. **Modes**: Edit Mode intercepts clicks and shows handles; Interact Mode
+   drives dashboard inputs, tabs and selections; Edit Mode is the default and
+   the session remembers the chosen mode.
+10. **Move/resize**: dragging handles updates `col`/`row`/`w`/`h` in the QMD
+    with q2dash push-down; a failed commit rolls back; the edit Canvas keeps a
+    desktop-width grid with horizontal scrolling on narrow screens.
+11. **Clone and delete**: Clone duplicates the selected target with a unique
+    id/name and keeps its definitions in one undo step; Delete confirms and is
+    undoable; plot/table/KPI titles and KPI metrics are edited via chat or QMD.
+12. **Tabs**: adding, renaming (title only), reordering, deleting (with
+    confirmation, never the last tab, implicit page materialized) and moving
+    components/inputs across tabs work and update the QMD accordingly.
+13. **Suggestions**: after a structural change, and on **Suggest interactions**,
+    at most three validated suggestions appear as Apply/Dismiss cards; Apply is
+    atomic and one undo step, Dismiss changes nothing, and a stale card cannot
+    be applied.
+14. **Draft persistence**: committed changes persist to `working_qmd` with a
+    debounce and reload restores them; only Save creates a Saved Version;
+    Publish/Export continue to save first.
+15. **Pending local edits**: Save/Publish/Export/chat-send/dashboard-switch
+    flush valid pending QMD edits; an unparseable QMD buffer or dirty inline
+    markdown editor blocks the action with a notice; leaving invalid local
+    changes asks before discarding.
+16. **Undo/redo**: typing bursts coalesce into one step; each Canvas operation,
+    applied suggestion and chat turn with QMD changes is one step; undo reverts
+    only QMD and keeps chat messages; redo is cleared by a new edit;
+    dashboard switch resets the stack; Save does not clear it.
+17. **Conflicts**: an external commit with local pending QMD text keeps the
+    local text, rejects its commit and shows Reload draft / Copy my text; with
+    no local pending text the reload is silent; a commit with a stale Draft
+    Revision is rejected without overwriting.
+18. **Responsive**: on narrow screens chat becomes a drawer, the left rail a
+    menu, the QMD panel stays collapsible and the canvas scrolls horizontally
+    at desktop width.

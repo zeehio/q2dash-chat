@@ -136,7 +136,9 @@ The viewer's Connect Databricks OAuth token is injected in memory as
 `${DATABRICKS_TOKEN}` for q2dash validation/preview and used by the SDK catalog
 adapter. No service-account or static-token fallback exists.
 
-**Preview modes:** the Preview pane has a **Preview data** switch:
+**Preview data modes and editor modes:** the single Canvas has a **Preview
+data** switch (Live / Sample) and an **Edit / Interact** toggle; the full editor
+behaviour is specified in [`docs/editor.md`](editor.md).
 
 - **Live (real data)** keeps a q2dash native session (`dash_create` /
   `dash_render` / `dash_event`) with the dashboard source and viewer
@@ -147,8 +149,12 @@ adapter. No service-account or static-token fallback exists.
   runtime: only referenced/pinned tables, up to 1000 rows per table, SQL in
   SQLite inside the iframe. Good for fast layout/design iteration and offline
   demos; dialect-specific functions may not preview.
+- **Edit Mode** (default) intercepts Canvas clicks to select components or
+  inputs and shows move/resize handles, the tab bar and the `+ Add` menu.
+- **Interact Mode** turns editing overlays off so inputs, tabs and chart/table
+  selections drive the dashboard as in the published app.
 
-`Q2DASH_PREVIEW_MODE` sets the initial selection (`auto` = live when any
+`Q2DASH_PREVIEW_MODE` sets the initial Preview Data Mode (`auto` = live when any
 configured source is `connect_databricks_viewer`, otherwise sample); the switch
 overrides it while editing. If live fails, switch to Sample or fix credentials.
 In live mode, missing a referenced table is handled by q2dash's normal SQL
@@ -253,10 +259,19 @@ The app keeps no local usage/cost ledger; use Databricks AI Gateway logs.
 - `Q2DASH_AUTH=local`: single-user local mode using `Q2DASH_USER` (optional,
   default `local`); no login.
 
-## 7. Save, Publish and Export bundle
+## 7. Save, Publish, Export bundle and the Working Draft
 
-- **Save** writes an immutable QMD version to App Files and updates
-  `current_version`.
+The editor is QMD-first: the **Working Draft** (`working_qmd`) is the single
+editable state behind the Canvas, the full-QMD source panel and chat. See
+[`docs/editor.md`](editor.md) for the complete behaviour specification.
+
+- Every committed change (QMD panel, Canvas operation, inline markdown, clone,
+  delete, move, tabs, chat tool call, applied suggestion or undo/redo) updates
+  `working_qmd` in the App Backend with a debounce of about 1 second. It does
+  **not** create a version; reloading recovers the latest committed Working
+  Draft.
+- **Save** writes an immutable Saved Version to App Files and updates
+  `current_version`. Save is explicit.
 - **Publish** exists only when `Q2DASH_PUBLISHER=connect`. It saves first,
   builds a Shiny bundle importing the installed `q2dash` wheel, deploys via the
   viewer's Connect API Visitor API Key integration and mirrors owner/editors to
@@ -268,6 +283,14 @@ The app keeps no local usage/cost ledger; use Databricks AI Gateway logs.
   touch Connect; another process can deploy the bundle. Bundle requirements
   default to `shiny\nq2dash==0.2.0\n` and can be overridden with
   `Q2DASH_EXPORT_REQUIREMENTS`.
+- Before Save, Publish, Export bundle, sending a chat message or switching
+  dashboards, valid pending QMD edits are flushed first. An unparseable local
+  QMD buffer or an inline markdown editor with unsaved changes blocks the action
+  with a notice; the app never saves or sends a QMD different from the one on
+  screen. Leaving a dashboard with invalid local changes asks before discarding
+  them.
+- Undo/redo is unified across the QMD panel, Canvas, chat operations and
+  applied suggestions (per session, bounded); Save does not clear it.
 
 ## 8. Packages, manifests and deployment tools
 

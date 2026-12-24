@@ -5,6 +5,13 @@ q2dash-chat is built from five independent configuration axes (see
 **app backend**, **LLM provider** and **named dashboard data sources**. The
 domain vocabulary is in [`GLOSSARY.md`](../GLOSSARY.md).
 
+Editor behaviour — the QMD-first Canvas, the full-QMD source panel, focused
+chat, interaction suggestions, tabs, undo and conflict handling — is specified
+in [`docs/editor.md`](editor.md), [ADR 0008](adr/0008-qmd-first-canvas-editor.md)
+and [ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md). The
+editor sections below describe the agreed architecture; implementation is in
+progress.
+
 ## Configuration axes
 
 - `Q2DASH_AUTH=connect|header|local`: `connect` uses Connect user headers and
@@ -27,9 +34,10 @@ require `Q2DASH_AUTH=connect`.
    session, `default_service_factory` constructs the configured store, catalog
    factory, LLM provider and publisher.
 2. The viewer identity is resolved by `identity.resolve_user` per the auth mode.
-3. The dashboards table/list drives the sidebar. The selected dashboard's
-   chat messages and `working_qmd` are loaded from the configured
-   **App Backend**.
+3. The left rail lists dashboards; the selected dashboard's chat messages,
+   `working_qmd` and Draft Revision are loaded from the configured
+   **App Backend**. The centre workspace hosts the Canvas and the QMD source
+   panel; chat is in the right sidebar.
 4. A chat turn resolves the dashboard's named **Source** and in-memory
    credentials (`sources.source_credentials`):
    - `auth=env`: `${VAR}` placeholders in `ggsql_uri` (and any explicit
@@ -54,14 +62,66 @@ require `Q2DASH_AUTH=connect`.
      `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed
    descriptions/comments are fetched only when requested.
-7. After the turn the working QMD and pinned tables are updated on the
-   dashboard and user/assistant/compact-tool-trace rows are batch-inserted into
-   `chat_messages`. No autosave versions are created.
-8. The preview pane renders in the selected mode: Live keeps a native q2dash
-   session (source credentials in memory) and forwards interactions as
-   `dash_event` calls; Sample calls `q2dash.export_dashboard` with only the
-   referenced/pinned tables and a 1000-row cap. Previews are cached per
-   dashboard content hash/session token/mode.
+7. Every change from the QMD panel, a Canvas operation, a chat tool call, a
+   suggestion application or undo/redo goes through one server-side commit
+   pipeline (section below): revision check, q2dash operation or text
+   validation, Working Draft update, undo step, debounced Working Draft
+   persistence and render-cache invalidation. After a chat turn, the pinned
+   tables are updated and user/assistant/compact-tool-trace rows are
+   batch-inserted into `chat_messages`. No autosave versions are created.
+8. The single Canvas renders the Working Draft in the selected Preview Data
+   Mode and Edit/Interact mode: Live keeps a native q2dash session (source
+   credentials in memory) and forwards interactions as `dash_event` calls;
+   Sample calls `q2dash.export_dashboard` with only the referenced/pinned
+   tables and a 1000-row cap. Renders are cached per dashboard content
+   hash/session token/mode.
+
+## Editor architecture
+
+The editor is **QMD-first**: `working_qmd` is the only editable state and the
+Canvas, the QMD source panel and chat are views over it. Visual edits use
+q2dash studio operations (`qmd_apply_operation`); QMD panel and inline markdown
+edits propose text; both travel through the same commit pipeline.
+
+- **Commit pipeline and revisions**: each dashboard session has one serialized
+  mutation queue and a Draft Revision. A proposal carries the base revision; a
+  stale proposal is rejected without overwriting. Accepted proposals are
+  validated with q2dash (`qmd_inspect` / operations), committed, recorded in
+  undo, persisted to `working_qmd` with a debounce (about 1 s) and re-rendered.
+  Unparseable text is not committed; the Canvas keeps the last successful
+  render with diagnostics. Chat tool calls, suggestion applications, clone,
+  delete, move and tab operations all use this same queue.
+- **Canvas**: one iframe renders the real dashboard in Live or Sample Preview.
+  An **Edit Mode** intercepts clicks to select a Component or Input, shows
+  drag/resize handles and a tab bar; **Interact Mode** turns those overlays off
+  so inputs, tabs and selections drive the dashboard. Grid items carry
+  `data-dash-path` and sidebar inputs carry `data-param`; selection is resolved
+  against `qmd_inspect` source spans. The QMD panel shows the selected block
+  (plot/table query, KPI `.kpi` block, input `params.<name>`, markdown) with
+  line numbers.
+- **Add flow**: Markdown inserts a card and opens the inline source editor;
+  Plot, Table, KPI and Input start a **Creation Intent** in chat with no
+  placeholder QMD. The assistant creates the needed model/metric/input and
+  component in one turn using q2dash studio operations.
+- **Focused chat**: selecting a component or input sets a visible Component
+  Focus chip and adds its identity, source fragment and linked model, metric,
+  input, dimension and selection definitions to the LLM context. Without a
+  chip the chat works on the whole dashboard.
+- **Interaction suggestions**: structural commits and an explicit action
+  trigger a validated suggestion pass limited to connecting existing inputs,
+  components and models (at most three suggestions). Suggestions are shown as
+  Apply/Dismiss cards and only mutate the draft when applied atomically as one
+  undo step.
+- **Undo/redo**: one per-session snapshot stack covers all surfaces; QMD
+  typing bursts group into one step, each Canvas/tab/clone/delete/suggestion
+  operation is one step, and a chat turn with QMD changes is one step. Undo
+  reverts only the Working Draft and keeps chat messages.
+- **Tabs**: the Canvas tab bar supports add, rename title, reorder and delete
+  (never the last tab, confirmation when non-empty) and moving components
+  across tabs via tab drop or the selection bar.
+
+The full interaction rules, shortcuts, conflict behaviour and acceptance
+criteria live in [`docs/editor.md`](editor.md).
 
 ## Persistence
 
@@ -128,8 +188,13 @@ rendering engine.
   `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
   `shiny\nq2dash==0.2.0\n`). Exporting is not publishing. See
   [ADR 0006](adr/0006-local-bundle-export.md).
-- Preview has two modes selected by the **Preview data** switch (initial value
-  from `Q2DASH_PREVIEW_MODE=auto|live|standalone`):
+- Before Save, Publish, Export bundle, sending a chat message or switching
+  dashboards, valid pending QMD text is flushed; an unparseable QMD buffer or a
+  dirty inline markdown editor blocks the action with a notice, so the app
+  never saves or sends a QMD different from the one on screen.
+- The single Canvas has two **Preview Data Modes** selected by the **Preview
+  data** switch (initial value from `Q2DASH_PREVIEW_MODE=auto|live|standalone`),
+  independent of the Edit/Interact toggle:
   - **Live** keeps a native q2dash session per dashboard/source/credentials
     (`dash_create`/`dash_render`/`dash_event` via `NativeQ2DashBridge`), renders
     the dashboard layout with server-side controls, and forwards iframe

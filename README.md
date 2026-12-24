@@ -53,6 +53,20 @@ and can export a Shiny bundle to a folder for another process to publish.
 - Credentials stay in environment variables/Connect integrations; they are
   never persisted in QMDs, app records, chat history or logs.
 
+## Editor design (agreed, implementation in progress)
+
+The editor moves to a right-hand chat sidebar around a central **Canvas** with
+an **Edit / Interact** toggle, plus a collapsible source panel showing the
+complete QMD with line numbers. The Working Draft stays the single source of
+truth: Canvas edits, code edits, chat tool calls and applied suggestions all go
+through one revision-checked commit pipeline with unified undo. The Canvas
+supports inline markdown editing, drag/resize, clone/delete, full tab editing
+and chat-scoped component editing; structural changes trigger validated
+interaction suggestions. The full behaviour specification is in
+[`docs/editor.md`](docs/editor.md), with
+[ADR 0008](docs/adr/0008-qmd-first-canvas-editor.md) and
+[ADR 0009](docs/adr/0009-focused-chat-and-interaction-suggestions.md).
+
 ## Quick start: local SQLite + folder + OpenRouter (no Connect, no Databricks)
 
 Use the complete example in
@@ -128,8 +142,9 @@ Connect admin, persistence and role notes.
   versus minimal local dependencies (pinned `q2dash==0.2.0`).
 - `manifest.databricks.json` / `manifest.no-databricks.json` — Connect
   manifest templates; copy one to `manifest.json` at deploy time.
+- `docs/editor.md` — behaviour specification for the QMD-first Canvas editor and focused chat.
 - `docs/setup.md` — configuration, deployment and manifests.
-- `docs/architecture.md` — request flow, persistence and extension points.
+- `docs/architecture.md` — request flow, editor architecture, persistence and extension points.
 - `docs/adr/` and [`GLOSSARY.md`](GLOSSARY.md) — design decisions and domain
   vocabulary.
 - `examples/local-sqlite-openrouter/` — runnable local example with sample

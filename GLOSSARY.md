@@ -9,7 +9,7 @@ A q2dash dashboard authored in the app, with one working draft, saved versions a
 _Avoid_: App, report, document
 
 **Working Draft**:
-The current editable QMD of a **Dashboard**.
+The current editable QMD of a **Dashboard**, and the single source of truth for all editor surfaces.
 _Avoid_: Current file, draft version
 
 **Saved Version**:
@@ -23,6 +23,48 @@ _Avoid_: Selected table, schema cache
 **Table Profile**:
 A bounded, read-only summary of a table's columns (distinct/null counts, low-cardinality or top values, label lengths and numeric ranges) used by the assistant to choose visuals and labels.
 _Avoid_: Data dump, sample
+
+### Editor
+
+**Canvas**:
+The interactive rendering of a **Working Draft** in the centre workspace, shown in **Edit Mode** or **Interact Mode** under the active **Preview Data Mode**.
+_Avoid_: Preview pane, iframe, WYSIWYG canvas
+
+**Edit Mode**:
+The **Canvas** mode in which a click selects a **Component** or **Input** for editing and shows move/resize controls instead of driving dashboard interactions.
+_Avoid_: Design mode, WYSIWYG mode
+
+**Interact Mode**:
+The **Canvas** mode in which **Inputs**, tabs and component selections behave as in the published **Dashboard**.
+_Avoid_: Preview mode, live mode
+
+**Preview Data Mode**:
+Whether the **Canvas** obtains its data through **Live Preview** or **Sample Preview**.
+_Avoid_: Preview mode (ambiguous with **Edit Mode** and **Interact Mode**)
+
+**Component**:
+A layout item of a **Dashboard** rendered on the **Canvas**: a plot, table, KPI or markdown card.
+_Avoid_: Widget, visual, card (except markdown card)
+
+**Input**:
+A named dashboard parameter that renders as a sidebar control and supplies values to models and components.
+_Avoid_: Filter, filter control, param
+
+**Component Focus**:
+The single **Component** or **Input** currently selected on the **Canvas**, which scopes chat requests and supplies its QMD fragment and related definitions to the assistant.
+_Avoid_: Selection, chat context, active item
+
+**Creation Intent**:
+A temporary chat focus for a requested new plot, table, KPI or input that has no QMD representation until the assistant applies it.
+_Avoid_: Placeholder, new-component mode
+
+**Interaction Suggestion**:
+A validated, optional proposal to connect existing **Inputs**, **Components** and models through parameters, selections, filters or interaction settings.
+_Avoid_: Recommendation, auto-filter
+
+**Draft Revision**:
+A token identifying one committed state of a **Working Draft**, used to reject edits based on an older state.
+_Avoid_: Version, commit
 
 ### Persistence
 
@@ -61,11 +103,11 @@ The component that publishes a saved dashboard bundle to Posit Connect, or none 
 _Avoid_: Deployer, local mode
 
 **Live Preview**:
-An interactive preview that queries the **Dashboard Data Source** through q2dash's native session on every interaction, using the real data and SQL dialect.
+A **Preview Data Mode** in which the **Canvas** queries the **Dashboard Data Source** through q2dash's native session on every interaction, using the real data and SQL dialect.
 _Avoid_: Real preview, server preview
 
 **Sample Preview**:
-An interactive preview that embeds a bounded sample of referenced tables into q2dash's standalone browser runtime and evaluates SQL in SQLite.
+A **Preview Data Mode** in which the **Canvas** embeds a bounded sample of referenced tables into q2dash's standalone browser runtime and evaluates SQL in SQLite.
 _Avoid_: Offline preview, fake preview
 
 **Exported Bundle**:
