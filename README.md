@@ -1,10 +1,10 @@
 # q2dash-chat
 
-A Shiny-for-Python chat app for authoring [q2dash](https://github.com/zeehio/q2dash)
-dashboards. It is built from independent axes: you can run it locally or on
-Posit Connect, store app state in a SQL database + folder or in Databricks, use
-Databricks or any OpenAI-compatible LLM, and point each dashboard at a
-different SQL data source.
+A Shiny-for-Python app for authoring [q2dash](https://github.com/zeehio/q2dash)
+dashboards with a QMD-first **Canvas** editor and focused chat. It is built from
+independent axes: you can run it locally or on Posit Connect, store app state in
+a SQL database + folder or in Databricks, use Databricks or any OpenAI-compatible
+LLM, and point each dashboard at a different SQL data source.
 
 ## How it fits together
 
@@ -22,11 +22,56 @@ and can export a Shiny bundle to a folder for another process to publish.
 
 ## Features
 
-- Chat per dashboard with tool-call traces; dashboards are owned by the
-  current user and can name editors.
+### Editor
+
+- **Layout**: top bar with dashboard state and global actions, a slim left rail
+  for dashboards, a central Canvas, a collapsible QMD source panel below it and
+  the chat on the right. On narrow screens the chat and rail become drawers and
+  the editable Canvas scrolls horizontally at desktop width.
+- **QMD-first Canvas**: the Working Draft (`working_qmd`) is the single source
+  of truth. The Canvas is a real q2dash render with an **Edit / Interact**
+  toggle: Edit selects components and inputs, shows move/resize handles and the
+  tab bar; Interact drives dashboard filters, tabs and selections.
+- **Full-QMD source panel**: CodeMirror 6 with line numbers and
+  Markdown/ggsql highlighting. Selecting a component scrolls and highlights its
+  block; selecting an input highlights `params.<name>` in the frontmatter.
+  Typing commits after a 500 ms debounce (Cmd/Ctrl+Enter applies immediately),
+  invalid text keeps the last valid Canvas render and shows diagnostics, and
+  external updates preserve cursor/scroll. Conflicts with local pending text
+  show a Reload draft / Copy my text banner.
+- **Direct manipulation**: drag/resize components on the 12-column grid
+  (push-down placement, rollback on failure), drag a component onto another tab
+  or use **Move to tab…**, clone/delete with confirmation, and add Markdown
+  inline. Add Plot, Table, KPI or Input starts a **Creation Intent** in chat so
+  the assistant creates the model/metric/input and component together.
+- **Tabs**: add, rename title (double-click or menu), reorder by drag or menu,
+  delete with confirmation (never the last tab); the first tab added to an
+  implicit page materializes the existing page.
+- **Focused chat**: selecting a component or input shows a focus chip and sends
+  the assistant its path/id, kind, title, QMD fragment and related
+  model/metric/input/selection definitions. Ambiguous requests target that
+  component; clearing the chip returns to dashboard-wide requests.
+- **Interaction suggestions**: structural changes and the **Suggest
+  interactions** action produce up to three validated proposals (input filters
+  and click/row-click cross-filters) as Apply/Dismiss cards. Apply is atomic and
+  one undo step; stale cards cannot be applied.
+- **Draft safety**: every committed change updates `working_qmd` with a
+  ~1 s debounce without creating versions; Save is explicit. Unified per-session
+  undo/redo covers QMD typing bursts, Canvas operations, chat turns and applied
+  suggestions. Pending valid QMD edits flush before Save/Publish/Export/chat/
+  dashboard switch; invalid QMD or unsaved inline markdown blocks those actions.
+
+The complete behaviour specification is in
+[`docs/editor.md`](docs/editor.md), with
+[ADR 0008](docs/adr/0008-qmd-first-canvas-editor.md) and
+[ADR 0009](docs/adr/0009-focused-chat-and-interaction-suggestions.md).
+
+### Data, LLM and publishing
+
 - Named dashboard data sources with explicit credentials: `env` (environment
   placeholders such as `${DB_PASSWORD}`) or `connect_databricks_viewer`
-  (Databricks OAuth through Connect's Databricks Viewer integration).
+  (Databricks OAuth through Connect's Databricks Viewer integration). Sources
+  use one canonical `ggsql_uri`, with `sqlalchemy_uri` only as an override.
 - SQLAlchemy Inspector + sqlglot catalog tools for generic SQL databases
   (`list_catalogs`, `list_schemas`, `list_tables`, `describe_table`,
   `load_table_context`, `unpin_table`, `profile_table`); SQLite is first-class
@@ -37,12 +82,12 @@ and can export a Shiny bundle to a folder for another process to publish.
   without raw SQL access.
 - The bundled q2dash authoring Skill is loaded into the system prompt, with
   q2dash inspection/validation/studio tools.
-- Interactive preview with a per-edit switch **Live (real data)** / **Sample
-  (local)**: live uses q2dash's native session engine against the real source
-  and dialect (no row cap); sample uses the standalone browser runtime with
-  only referenced/pinned tables (capped at 1000 rows per table, SQLite in the
-  browser). `Q2DASH_PREVIEW_MODE=auto|live|standalone` sets the initial choice
-  (`auto`: live for Databricks viewer sources, sample otherwise).
+- **Preview data** switch **Live (real data)** / **Sample (local)**: live uses
+  q2dash's native session engine against the real source and dialect (no row
+  cap); sample uses the standalone browser runtime with only referenced/pinned
+  tables (capped at 1000 rows per table, SQLite in the browser).
+  `Q2DASH_PREVIEW_MODE=auto|live|standalone` sets the initial choice (`auto`:
+  live for Databricks viewer sources, sample otherwise).
 - Explicit **Save** creates an immutable QMD version in App Files; **Publish**
   (Connect only) deploys a Shiny bundle as the viewer; **Export bundle** writes
   a Shiny bundle to `Q2DASH_EXPORT_DIR` without publishing.
@@ -52,20 +97,6 @@ and can export a Shiny bundle to a folder for another process to publish.
   No local token/cost ledger is kept.
 - Credentials stay in environment variables/Connect integrations; they are
   never persisted in QMDs, app records, chat history or logs.
-
-## Editor: QMD-first Canvas and focused chat
-
-The app uses a right-hand chat sidebar around a central **Canvas** with an
-**Edit / Interact** toggle, plus a collapsible source panel showing the
-complete QMD with line numbers. The Working Draft stays the single source of
-truth: Canvas edits, code edits, chat tool calls and applied suggestions all go
-through one revision-checked commit pipeline with unified undo. The Canvas
-supports inline markdown editing, drag/resize, clone/delete, full tab editing
-and chat-scoped component editing; structural changes trigger validated
-interaction suggestions. The full behaviour specification is in
-[`docs/editor.md`](docs/editor.md), with
-[ADR 0008](docs/adr/0008-qmd-first-canvas-editor.md) and
-[ADR 0009](docs/adr/0009-focused-chat-and-interaction-suggestions.md).
 
 ## Quick start: local SQLite + folder + OpenRouter (no Connect, no Databricks)
 
@@ -106,9 +137,21 @@ Databricks configuration.
 
 ## Screenshots
 
-Local mode with SQLite app database, local files and an interactive q2dash preview:
+Local mode with SQLite app database, local files and the QMD-first editor:
+selecting a plot focuses the chat, highlights its block in the QMD panel and
+shows the edit toolbar on the Canvas.
 
-![q2dash-chat local mode with chat and interactive preview](docs/images/app-local-preview.png)
+![q2dash-chat editor with Canvas, QMD source panel and focused chat](docs/images/app-local-preview.png)
+
+Clicking a markdown card opens the inline markdown editor while the QMD panel
+highlights the same block:
+
+![Inline markdown editor over the Canvas](docs/images/editor-markdown.png)
+
+Validated interaction suggestions appear as Apply/Dismiss cards in the chat
+sidebar:
+
+![Interaction suggestions in the chat sidebar](docs/images/editor-suggestions.png)
 
 Exported standalone dashboard (offline interactive HTML produced by q2dash):
 
@@ -135,8 +178,12 @@ Connect admin, persistence and role notes.
 
 ## Repository layout
 
-- `q2dash_chat/` — Shiny app, SQL/Databricks stores, source registry/catalog,
-  LLM providers, publisher/exporter, tool runtime and chat loop.
+- `q2dash_chat/` — Shiny app wiring (`app.py`), editor session and commit
+  pipeline (`editor.py`), interaction suggestions (`suggestions.py`),
+  SQL/Databricks stores, source registry/catalog, LLM providers,
+  publisher/exporter, tool runtime and chat loop.
+- `q2dash_chat/assets/` — inlined editor CSS/JS, Canvas iframe bridge and the
+  CodeMirror 6 bundle (no CDN or Node build needed at runtime).
 - `app.py` — entrypoint (`shiny run app.py` or Connect).
 - `requirements.txt` / `requirements-local.txt` — full Connect dependencies
   versus minimal local dependencies (pinned `q2dash==0.2.0`).
@@ -149,7 +196,7 @@ Connect admin, persistence and role notes.
   vocabulary.
 - `examples/local-sqlite-openrouter/` — runnable local example with sample
   SQLite data and environment template.
-- `docs/images/` — screenshots of the app and preview.
+- `docs/images/` — screenshots of the editor and exported dashboard.
 - `tests/` — unit tests with in-memory/fake adapters (no network).
 
 ## Testing
@@ -159,4 +206,6 @@ python3 -m unittest discover -s tests -v
 ```
 
 The test suite uses fake LLM/catalog/publisher adapters and temporary SQLite
-databases; it does not need Databricks, Connect or network access.
+databases, plus the real q2dash bridge for editor session tests; it does not
+need Databricks, Connect or network access. The q2dash 0.2.0 wheel from
+`requirements-local.txt` is required.

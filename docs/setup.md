@@ -291,6 +291,12 @@ editable state behind the Canvas, the full-QMD source panel and chat. See
   them.
 - Undo/redo is unified across the QMD panel, Canvas, chat operations and
   applied suggestions (per session, bounded); Save does not clear it.
+- The editor UI ships inside the package (`q2dash_chat/assets/`): `app.py`
+  inlines `editor.css`, `editor.js`, `canvas_bridge.js` and the CodeMirror 6
+  bundle into the page, so there is no CDN or Node build step at runtime (and
+  works offline/behind a firewall). `pyproject.toml` includes `assets/*` as
+  package data. The extracted Canvas iframe document also embeds
+  `canvas_bridge.js` for Edit Mode selection and drag/resize handles.
 
 ## 8. Packages, manifests and deployment tools
 

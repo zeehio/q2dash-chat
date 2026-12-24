@@ -33,10 +33,11 @@ require `Q2DASH_AUTH=connect`.
    session, `default_service_factory` constructs the configured store, catalog
    factory, LLM provider and publisher.
 2. The viewer identity is resolved by `identity.resolve_user` per the auth mode.
-3. The left rail lists dashboards; the selected dashboard's chat messages,
-   `working_qmd` and Draft Revision are loaded from the configured
-   **App Backend**. The centre workspace hosts the Canvas and the QMD source
-   panel; chat is in the right sidebar.
+3. The left rail lists dashboards; the selected dashboard's chat messages and
+   `working_qmd` are loaded from the configured **App Backend**, and the Draft
+   Revision is derived from `working_qmd` (a content hash). The centre
+   workspace hosts the Canvas and the QMD source panel; chat is in the right
+   sidebar.
 4. A chat turn resolves the dashboard's named **Source** and in-memory
    credentials (`sources.source_credentials`):
    - `auth=env`: `${VAR}` placeholders in `ggsql_uri` (and any explicit
@@ -80,16 +81,21 @@ require `Q2DASH_AUTH=connect`.
 The editor is **QMD-first**: `working_qmd` is the only editable state and the
 Canvas, the QMD source panel and chat are views over it. Visual edits use
 q2dash studio operations (`qmd_apply_operation`); QMD panel and inline markdown
-edits propose text; both travel through the same commit pipeline.
+edits propose text; both travel through the same commit pipeline. The server
+session is implemented by `EditorSession` in `q2dash_chat/editor.py`, wired to
+Shiny custom messages in `app.py`; the browser client lives in
+`q2dash_chat/assets/editor.js` and `canvas_bridge.js`.
 
 - **Commit pipeline and revisions**: each dashboard session has one serialized
-  mutation queue and a Draft Revision. A proposal carries the base revision; a
-  stale proposal is rejected without overwriting. Accepted proposals are
-  validated with q2dash (`qmd_inspect` / operations), committed, recorded in
-  undo, persisted to `working_qmd` with a debounce (about 1 s) and re-rendered.
-  Unparseable text is not committed; the Canvas keeps the last successful
-  render with diagnostics. Chat tool calls, suggestion applications, clone,
-  delete, move and tab operations all use this same queue.
+  mutation queue and a Draft Revision (currently the first 24 hex characters of
+  the `working_qmd` SHA-256). A proposal carries the base revision; a stale
+  proposal is rejected without overwriting and the session reloads the store
+  state. Accepted proposals are validated with q2dash (`qmd_inspect` /
+  operations), committed, recorded in undo (50-step limit), persisted to
+  `working_qmd` with a 1 s debounce and re-rendered. Unparseable text is not
+  committed; the Canvas keeps the last successful render with diagnostics.
+  Chat tool calls, suggestion applications, clone, delete, move and tab
+  operations all use this same queue.
 - **Canvas**: one iframe renders the real dashboard in Live or Sample Preview.
   An **Edit Mode** intercepts clicks to select a Component or Input, shows
   drag/resize handles and a tab bar; **Interact Mode** turns those overlays off
@@ -104,20 +110,28 @@ edits propose text; both travel through the same commit pipeline.
   component in one turn using q2dash studio operations.
 - **Focused chat**: selecting a component or input sets a visible Component
   Focus chip and adds its identity, source fragment and linked model, metric,
-  input, dimension and selection definitions to the LLM context. Without a
-  chip the chat works on the whole dashboard.
+  input, dimension and selection definitions to the LLM context. The prompt is
+  passed as `focus_prompt` to `ChatService.run_turn` and appended to the system
+  prompt under `## Focused editing context`; Creation Intents add the
+  instructions for creating the requested component and its definitions.
+  Without a chip the chat works on the whole dashboard.
 - **Interaction suggestions**: structural commits and an explicit action
-  trigger a validated suggestion pass limited to connecting existing inputs,
-  components and models (at most three suggestions). Suggestions are shown as
+  trigger `suggest_interactions` in `q2dash_chat/suggestions.py` (at most three
+  suggestions). It deterministically proposes simple input-to-model filters
+  (wrapping the model SQL with a `{{params.<name>}}` predicate) and
+  click/row-click cross-filter selections between plots/tables sharing a
+  dimension; each candidate is validated on a throwaway copy through
+  `qmd_apply_operation` and `qmd_inspect`. Suggestions are shown as
   Apply/Dismiss cards and only mutate the draft when applied atomically as one
-  undo step.
+  undo step; stale cards carry an old revision and cannot be applied.
 - **Undo/redo**: one per-session snapshot stack covers all surfaces; QMD
   typing bursts group into one step, each Canvas/tab/clone/delete/suggestion
   operation is one step, and a chat turn with QMD changes is one step. Undo
   reverts only the Working Draft and keeps chat messages.
 - **Tabs**: the Canvas tab bar supports add, rename title, reorder and delete
   (never the last tab, confirmation when non-empty) and moving components
-  across tabs via tab drop or the selection bar.
+  across tabs via tab drop or the selection bar; inputs are global sidebar
+  parameters and are not moved between tabs.
 
 The full interaction rules, shortcuts, conflict behaviour and acceptance
 criteria live in [`docs/editor.md`](editor.md).
@@ -207,6 +221,10 @@ rendering engine.
 
 ## Extension points
 
+- `EditorSession` (`editor.py`), `suggest_interactions` (`suggestions.py`) and
+  the inlined browser assets in `q2dash_chat/assets/`: editor state/commit
+  pipeline, interaction suggestions and the code/QMD UI (CodeMirror bundle and
+  Canvas iframe bridge).
 - `WorkspaceStore` (`storage.py`): `SqlAppStore`, `DatabricksStore`; `MemoryStore`
   and `LocalStore` are test helpers.
 - `CatalogClient` (`sqlcatalog.py` / `databricks.py`): SQLAlchemy Inspector and

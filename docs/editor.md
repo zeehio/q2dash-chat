@@ -212,7 +212,8 @@ does not insert a provisional component and does not send a message by itself.
 ### 6.2 QMD source panel
 
 - One panel, one tab: the complete QMD, always with visible line numbers,
-  using CodeMirror 6 with Markdown/YAML/ggsql highlighting.
+  using CodeMirror 6 with Markdown highlighting and SQL highlighting inside
+  ggsql code fences.
 - It is collapsible; selecting a component opens it when needed and
   scrolls/highlights the component's block. The panel does not replace the
   text selection while the user is typing.
