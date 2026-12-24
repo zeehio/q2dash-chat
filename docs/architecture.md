@@ -73,8 +73,9 @@ require `Q2DASH_AUTH=connect`.
    Mode and Edit/Interact mode: Live keeps a native q2dash session (source
    credentials in memory) and forwards interactions as `dash_event` calls;
    Sample calls `q2dash.export_dashboard` with only the referenced/pinned
-   tables and a 1000-row cap. Renders are cached per dashboard content
-   hash/session token/mode.
+   tables and a 1000-row cap. Renders are cached per dashboard content hash,
+   pinned tables (for Sample, since they are embedded), session token and
+   Preview Data Mode.
 
 ## Editor architecture
 
@@ -123,7 +124,9 @@ Shiny custom messages in `app.py`; the browser client lives in
   dimension; each candidate is validated on a throwaway copy through
   `qmd_apply_operation` and `qmd_inspect`. Suggestions are shown as
   Apply/Dismiss cards and only mutate the draft when applied atomically as one
-  undo step; stale cards carry an old revision and cannot be applied.
+  undo step; after an Apply the remaining cards are regenerated against the
+  new revision (preserving the applied change), while cards made stale by an
+  unrelated edit carry an old revision and cannot be applied.
 - **Undo/redo**: one per-session snapshot stack covers all surfaces; QMD
   typing bursts group into one step, each Canvas/tab/clone/delete/suggestion
   operation is one step, and a chat turn with QMD changes is one step. Undo

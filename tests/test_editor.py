@@ -472,6 +472,47 @@ class EditorFocusAndChatTests(EditorTestBase):
         self.assertIn("region_pick", system)
 
 
+class EditorPreviewTests(unittest.TestCase):
+    def test_sample_preview_cache_key_includes_pinned_tables(self):
+        from types import SimpleNamespace
+        from q2dash_chat.models import Dashboard
+
+        class FakeService:
+            config = SimpleNamespace(preview_mode="standalone", data_sources={})
+
+            def preview_document(self, dash, headers=None, session_token=None):
+                if not dash.pinned_tables:
+                    return {"ok": False, "error": "No referenced tables found for preview; ask the assistant to load the table context first."}
+                return {"ok": True, "html": "<html><body>pinned " + ",".join(dash.pinned_tables) + "</body></html>"}
+
+        service = FakeService()
+        editor = EditorSession(service, "alice", persist_debounce=0)
+        editor.dashboard = Dashboard(
+            id="d1", name="Demo", slug="demo", owner="alice", working_qmd="qmd",
+            pinned_tables=[], data_source="local",
+        )
+        editor.qmd = "qmd"
+        first = editor.preview_payload()
+        self.assertIsNotNone(first)
+        self.assertIn("No referenced tables", first["error"] or "")
+        editor.dashboard.pinned_tables = ["main.sales"]
+        second = editor.preview_payload()
+        self.assertIsNotNone(second)
+        self.assertIsNone(second["error"])
+        self.assertIn("main.sales", second["html"] or "")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["id"], editor.preview_payload()["id"])
+
+    def test_default_tool_round_limit_is_increased(self):
+        self.assertEqual(load_config({
+            "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
+            "Q2DASH_APP_DB_URL": "sqlite:////tmp/app.sqlite", "Q2DASH_APP_FILES_DIR": "/tmp/files",
+            "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_LLM_BASE_URL": "https://llm/v1",
+            "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/s.sqlite", "auth": "env"}}),
+        }).max_tool_rounds, 24)
+
+
 class EditorSuggestionTests(EditorTestBase):
     def test_suggestions_are_bounded_valid_applied_atomically_and_staleness_is_checked(self):
         self.set_qmd(RICH_QMD)
@@ -490,9 +531,30 @@ class EditorSuggestionTests(EditorTestBase):
         self.assertTrue(applied["ok"], applied)
         self.assertNotEqual(self.editor.qmd, before)
         self.assertEqual(len(self.editor.undo_stack), 1)
-        self.assertEqual(len(self.editor.state()["suggestions"]), len(suggestions) - 1)
-        undo = self.editor.handle({"action": "undo", "base_revision": self.editor.revision})
-        self.assertTrue(undo["ok"])
+        # Remaining cards from the batch are rebuilt against the new revision and
+        # stay applicable; applying another one keeps the first change intact.
+        remaining = self.editor.state()["suggestions"]
+        self.assertGreaterEqual(len(remaining), 1)
+        self.assertEqual(len(remaining), len(suggestions) - 1)
+        self.assertTrue(all(not s["stale"] for s in remaining))
+        self.assertTrue(all(s["base_revision"] == self.editor.revision for s in remaining))
+        second = remaining[0]
+        applied2 = self.editor.handle({"action": "apply_suggestion", "id": second["id"], "base_revision": self.editor.revision})
+        self.assertTrue(applied2["ok"], applied2)
+        self.assertEqual(len(self.editor.undo_stack), 2)
+        selection_names = [
+            next(op["name"] for op in s["ops"] if op.get("op") == "upsert_selection")
+            for s in (first, second)
+        ]
+        for name in selection_names:
+            self.assertIn(name, self.editor.qmd)
+        sales_model = self.editor.state()["view"]["models"]["sales"]
+        for name in selection_names:
+            self.assertIn(name, sales_model.get("filter_by") or [])
+        # Two undo steps revert both applied suggestions in reverse order.
+        self.assertTrue(self.editor.handle({"action": "undo", "base_revision": self.editor.revision})["ok"])
+        self.assertEqual(len(self.editor.undo_stack), 1)
+        self.assertTrue(self.editor.handle({"action": "undo", "base_revision": self.editor.revision})["ok"])
         self.assertEqual(self.editor.qmd, before)
         # A subsequent edit makes existing cards stale; re-applying is rejected.
         result = self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})

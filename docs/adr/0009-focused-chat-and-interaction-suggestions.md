@@ -12,6 +12,6 @@ Chat is scoped by an explicit, visible **Component Focus**: selecting a componen
 
 - The assistant's context builder must include target metadata, source fragment and linked definitions, and prompts must steer ambiguous requests to the focused target while flagging shared-model/metric/input edits.
 - A Creation Intent has no layout path or id until it is applied; it is shown as a distinct chip and the resulting component replaces the intent in the focus chip.
-- Suggestion cards carry the Draft Revision from generation; any intervening commit makes the card stale and unapplicable.
+- Suggestion cards carry the Draft Revision from generation; any unrelated intervening commit makes the card stale and unapplicable, while applying one card rebuilds the remaining cards of that batch against the new draft/revision so they stay usable and preserve the applied change.
 - Suggestions do not invent new inputs or models unless the user explicitly asks; those remain Creation Intent or chat-driven flows.
 - All focus, intent and suggestion targets go through the same revision-checked commit pipeline and unified undo stack as direct Canvas and QMD edits.

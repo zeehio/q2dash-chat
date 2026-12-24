@@ -51,7 +51,8 @@ Required variables for this configuration:
   `Q2DASH_EXPORT_DIR` (enables “Export bundle”), `Q2DASH_EXPORT_REQUIREMENTS`
   (default `shiny\nq2dash==0.2.0\n`), `Q2DASH_PREVIEW_MODE`
   (`auto|live|standalone`, default `auto`), `Q2DASH_LLM_MAX_TOKENS`,
-  `Q2DASH_MAX_TOOL_ROUNDS`, `Q2DASH_HISTORY_LIMIT`, `Q2DASH_APP_NAME`.
+  `Q2DASH_MAX_TOOL_ROUNDS` (default `24`), `Q2DASH_HISTORY_LIMIT`,
+  `Q2DASH_APP_NAME`.
 
 ## 2. Posit Connect without Databricks
 

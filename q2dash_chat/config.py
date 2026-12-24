@@ -90,7 +90,7 @@ class Config:
 
     app_name: str = "q2dash-chat"
     llm_max_tokens: int = 4096
-    max_tool_rounds: int = 8
+    max_tool_rounds: int = 24
     history_limit: int = 40
 
     @property
@@ -270,7 +270,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
 
     try:
         max_tokens = int(get("Q2DASH_LLM_MAX_TOKENS") or "4096")
-        max_tool_rounds = int(get("Q2DASH_MAX_TOOL_ROUNDS") or "8")
+        max_tool_rounds = int(get("Q2DASH_MAX_TOOL_ROUNDS") or "24")
         history_limit = int(get("Q2DASH_HISTORY_LIMIT") or "40")
     except ValueError as exc:
         raise ConfigError(f"invalid integer setting: {exc}") from exc

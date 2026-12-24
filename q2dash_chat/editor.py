@@ -828,7 +828,11 @@ class EditorSession:
         if not info.get("parse_ok"):
             raise EditorError(f"Could not apply suggestion: {info.get('parse_error') or 'invalid QMD'}")
         self._accept_text(text, info, source="suggestion", coalesce=False, auto_suggest=False)
-        self.suggestions = [s for s in self.suggestions if s.get("id") != suggestion_id]
+        # Rebuild the remaining cards against the new draft/revision so the
+        # rest of the batch stays applicable with fresh operations (and the
+        # applied suggestion is not proposed again because its filter/selection
+        # now already exists).
+        self._generate_suggestions(force=True)
         self.last_suggest_fp = _structural_fingerprint(self.inspect)
         return "Suggestion applied"
 
@@ -1232,12 +1236,20 @@ class EditorSession:
         dash.working_qmd = self.qmd
         token_hash = hashlib.sha256((self.session_token or "").encode("utf-8")).hexdigest()[:16]
         qmd_hash = hashlib.sha256(self.qmd.encode("utf-8")).hexdigest()
+        # Sample preview embeds referenced/pinned tables, so pinning a table
+        # changes the preview even when the QMD text itself did not change.
+        pinned_key = ""
+        if self.preview_mode != "live":
+            pinned_key = hashlib.sha256(
+                json.dumps(list(dash.pinned_tables or []), ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()[:16]
         key = (
             dash.id,
             qmd_hash,
             token_hash,
             self.preview_mode,
             self.preview_version if self.preview_mode == "live" else 0,
+            pinned_key,
         )
         key_text = "|".join(str(x) for x in key)
         if self.preview_cache.get("key") == key_text:

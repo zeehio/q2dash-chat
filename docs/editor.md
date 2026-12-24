@@ -336,8 +336,13 @@ results, but it only produces proposals.
   Working Draft unchanged.
 - Suggestions are never applied automatically and are never mixed into the
   normal assistant reply text.
-- **Apply** carries the Draft Revision from when the card was generated; if
-  the draft changed meanwhile, the card becomes stale and is not applied.
+- After an **Apply**, the remaining cards from the same batch are rebuilt
+  against the new draft and Draft Revision (the applied suggestion is not
+  proposed again), so they stay applicable and their regenerated operations
+  preserve the change just applied.
+- **Apply** carries the Draft Revision from when the card was generated; if an
+  unrelated edit, chat turn or undo changes the draft meanwhile, older cards
+  become stale and are not applied.
 
 ## 9. Draft persistence, Save, Publish and Export
 
@@ -466,8 +471,10 @@ switching dashboards:
     QMD accordingly; inputs are global sidebar parameters.
 13. **Suggestions**: after a structural change, and on **Suggest interactions**,
     at most three validated suggestions appear as Apply/Dismiss cards; Apply is
-    atomic and one undo step, Dismiss changes nothing, and a stale card cannot
-    be applied.
+    atomic and one undo step, Dismiss changes nothing, applying one rebuilds the
+    remaining cards against the new revision so they stay applicable and keep
+    the earlier change, and a card made stale by an unrelated edit cannot be
+    applied.
 14. **Draft persistence**: committed changes persist to `working_qmd` with a
     debounce and reload restores them; only Save creates a Saved Version;
     Publish/Export continue to save first.
