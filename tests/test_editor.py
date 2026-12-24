@@ -1,0 +1,536 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from q2dash_chat.auth import StaticDatabricksTokenProvider
+from q2dash_chat.bridge import NativeQ2DashBridge
+from q2dash_chat.config import load_config
+from q2dash_chat.editor import EditorSession, qmd_revision
+from q2dash_chat.llm import LlmResponse, ScriptedLlmProvider, ToolCall
+from q2dash_chat.publisher import NoPublisher
+from q2dash_chat.service import ChatService
+from q2dash_chat.storage import SqlAppStore
+
+ROOT = Path(__file__).resolve().parents[1]
+RICH_QMD = (ROOT / "examples" / "local-sqlite-openrouter" / "dashboard.qmd").read_text(encoding="utf-8")
+
+
+class FakeCatalog:
+    def directory_summary(self):
+        return [{"catalog": "main", "schemas": ["main"]}]
+
+    def compact(self, full_name):
+        return {"full_name": full_name, "columns": []}
+
+
+class ScriptedHandler:
+    def __init__(self):
+        self.responses = []
+
+    def __call__(self, messages, tools, user):
+        if not self.responses:
+            return LlmResponse(content="ok")
+        return self.responses.pop(0)
+
+
+class EditorTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="q2dash-editor-test-")
+        self.config = load_config(
+            {
+                "Q2DASH_AUTH": "local",
+                "Q2DASH_USER": "alice",
+                "Q2DASH_PUBLISHER": "none",
+                "Q2DASH_APP_BACKEND": "sql",
+                "Q2DASH_LLM_PROVIDER": "openai_compatible",
+                "Q2DASH_APP_DB_URL": f"sqlite:///{self.tmp}/app.sqlite",
+                "Q2DASH_APP_FILES_DIR": f"{self.tmp}/files",
+                "Q2DASH_EXPORT_DIR": f"{self.tmp}/exports",
+                "Q2DASH_LLM_BASE_URL": "https://llm.example/v1",
+                "Q2DASH_LLM_MODEL": "openai/test",
+                "Q2DASH_LLM_API_KEY": "test-key",
+                "Q2DASH_DATA_SOURCES": json.dumps(
+                    {"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}
+                ),
+            }
+        )
+        self.store = SqlAppStore(
+            self.config.app_db_url or "",
+            self.config.app_files_dir or "",
+            self.config.dashboards_table,
+            self.config.chat_messages_table,
+        )
+        self.store.ensure_ready()
+        self.handler = ScriptedHandler()
+        self.llm = ScriptedLlmProvider(handler=self.handler)
+        self.service = ChatService(
+            self.config,
+            self.store,
+            NativeQ2DashBridge(),
+            StaticDatabricksTokenProvider("token"),
+            lambda source, token: FakeCatalog(),
+            self.llm,
+            NoPublisher(),
+        )
+        self.dash = self.service.create_dashboard("alice", "Editor Test", "local")
+        self.editor = EditorSession(self.service, "alice", persist_debounce=0)
+        self.editor.open_dashboard(self.dash.id)
+
+    def set_qmd(self, qmd: str) -> None:
+        dash = self.store.get_dashboard(self.dash.id, "alice")
+        dash.working_qmd = qmd
+        self.store.update_dashboard(dash, "alice")
+        self.editor.open_dashboard(self.dash.id)
+
+    def item(self, **filters):
+        for item in self.editor.state()["view"].get("items") or []:
+            if all(item.get(key) == value for key, value in filters.items()):
+                return item
+        raise AssertionError(f"item not found: {filters}")
+
+    def tab(self, **filters):
+        for tab in self.editor.state()["view"].get("tabs") or []:
+            if all(tab.get(key) == value for key, value in filters.items()):
+                return tab
+        raise AssertionError(f"tab not found: {filters}")
+
+
+class EditorCommitTests(EditorTestBase):
+    def test_qmd_commit_validation_and_revert_to_last_valid(self):
+        original = self.editor.qmd
+        original_rev = self.editor.revision
+        # Invalid QMD is rejected and does not commit.
+        bad = self.editor.handle({"action": "commit_qmd", "text": "not: [valid qmd", "base_revision": original_rev, "coalesce": False})
+        self.assertFalse(bad["ok"])
+        self.assertTrue(bad.get("invalid_qmd"))
+        self.assertTrue(bad.get("diagnostics"))
+        self.assertEqual(self.editor.qmd, original)
+        self.assertEqual(self.editor.revision, original_rev)
+        self.assertEqual(self.store.get_dashboard(self.dash.id, "alice").working_qmd, original)
+        # Valid QMD commits, persists immediately (debounce=0) and changes revision.
+        good = original.replace("Editor Test", "Editor Test v2", 1)
+        ok = self.editor.handle({"action": "commit_qmd", "text": good, "base_revision": original_rev, "coalesce": False})
+        self.assertTrue(ok["ok"])
+        self.assertEqual(self.editor.qmd, good)
+        self.assertEqual(self.editor.revision, qmd_revision(good))
+        self.assertEqual(self.store.get_dashboard(self.dash.id, "alice").working_qmd, good)
+        # A stale base revision is a conflict and is not applied.
+        stale = self.editor.handle({"action": "commit_qmd", "text": original, "base_revision": original_rev, "coalesce": False})
+        self.assertFalse(stale["ok"])
+        self.assertTrue(stale.get("conflict"))
+        self.assertEqual(self.editor.qmd, good)
+
+    def test_undo_bursts_coalescing_and_redo(self):
+        now = [100.0]
+        editor = EditorSession(self.service, "alice", persist_debounce=0, clock=lambda: now[0])
+        editor.open_dashboard(self.dash.id)
+        base = editor.qmd
+        rev = editor.revision
+        steps = ["Editor Test a", "Editor Test ab", "Editor Test abc"]
+        for index, title in enumerate(steps):
+            text = base.replace('title: "Editor Test"', f'title: "{title}"', 1)
+            self.assertTrue(editor.commit_text(text, rev, source="qmd_text", coalesce=True, auto_suggest=False))
+            rev = editor.revision
+            now[0] += 0.4
+        # Three typing commits within 1.5 s gaps form one undo step.
+        self.assertEqual(len(editor.undo_stack), 1)
+        now[0] += 2.0
+        fourth = base.replace('title: "Editor Test"', 'title: "Editor Test abcd"', 1)
+        self.assertTrue(editor.commit_text(fourth, rev, source="qmd_text", coalesce=True, auto_suggest=False))
+        rev = editor.revision
+        self.assertEqual(len(editor.undo_stack), 2)
+        # An explicit non-coalesced commit starts a new step.
+        fifth = fourth.replace("Editor Test abcd", "Editor Test abcde", 1)
+        self.assertTrue(editor.commit_text(fifth, rev, source="qmd_text", coalesce=False, auto_suggest=False))
+        rev = editor.revision
+        self.assertEqual(len(editor.undo_stack), 3)
+        # Save does not clear undo.
+        saved = editor.handle({"action": "save", "base_revision": rev})
+        self.assertTrue(saved["ok"])
+        self.assertEqual(len(editor.undo_stack), 3)
+        # Undo restores the previous burst state, not an intermediate keystroke.
+        undone = editor.handle({"action": "undo", "base_revision": editor.revision})
+        self.assertTrue(undone["ok"])
+        self.assertIn('title: "Editor Test abcd"', editor.qmd)
+        undone2 = editor.handle({"action": "undo", "base_revision": editor.revision})
+        self.assertTrue(undone2["ok"])
+        self.assertIn('title: "Editor Test abc"', editor.qmd)
+        # Redo re-applies and is cleared by a new edit.
+        redone = editor.handle({"action": "redo", "base_revision": editor.revision})
+        self.assertTrue(redone["ok"])
+        self.assertIn('title: "Editor Test abcd"', editor.qmd)
+        editor.commit_text(editor.qmd + "\n", editor.revision, source="qmd_text", coalesce=False, auto_suggest=False)
+        self.assertEqual(len(editor.redo_stack), 0)
+
+    def test_undo_limit(self):
+        now = [0.0]
+        editor = EditorSession(self.service, "alice", persist_debounce=0, clock=lambda: now[0])
+        editor.open_dashboard(self.dash.id)
+        for index in range(55):
+            now[0] += 5.0
+            editor.commit_operation({"op": "set_title", "title": f"Title {index}"}, editor.revision, auto_suggest=False)
+        self.assertEqual(len(editor.undo_stack), 50)
+
+    def test_external_conflict_refreshes_session_without_overwrite(self):
+        other = EditorSession(self.service, "alice", persist_debounce=0)
+        other.open_dashboard(self.dash.id)
+        editor = self.editor
+        old_rev = editor.revision
+        title_a = editor.qmd.replace("Editor Test", "Changed by A", 1)
+        self.assertTrue(other.commit_text(title_a, other.revision, source="qmd_text", coalesce=False, auto_suggest=False))
+        result = editor.handle({"action": "commit_qmd", "text": editor.qmd.replace("Editor Test", "Changed by B", 1), "base_revision": old_rev, "coalesce": False})
+        self.assertFalse(result["ok"])
+        self.assertTrue(result.get("conflict"))
+        self.assertTrue(result.get("external"))
+        self.assertEqual(editor.qmd, title_a)
+        self.assertEqual(editor.state()["qmd"], title_a)
+        self.assertEqual(self.store.get_dashboard(self.dash.id, "alice").working_qmd, title_a)
+
+    def test_pending_qmd_flush_and_inline_guard_on_save(self):
+        original = self.editor.qmd
+        title_new = original.replace("Editor Test", "Pending title", 1)
+        # Dirty inline markdown blocks save.
+        blocked = self.editor.handle({"action": "save", "base_revision": self.editor.revision, "inline_dirty": True})
+        self.assertFalse(blocked["ok"])
+        self.assertIsNone(self.store.get_dashboard(self.dash.id, "alice").current_version)
+        # Invalid pending QMD blocks save and does not create a version.
+        bad = self.editor.handle({"action": "save", "base_revision": self.editor.revision, "pending_qmd": "not: [valid"})
+        self.assertFalse(bad["ok"])
+        self.assertIsNone(self.store.get_dashboard(self.dash.id, "alice").current_version)
+        # Valid pending QMD is flushed before saving.
+        ok = self.editor.handle({"action": "save", "base_revision": self.editor.revision, "pending_qmd": title_new})
+        self.assertTrue(ok["ok"])
+        saved = self.store.get_dashboard(self.dash.id, "alice")
+        self.assertIsNotNone(saved.current_version)
+        self.assertEqual(self.store.get_version(self.dash.id, saved.current_version, "alice"), title_new)
+        self.assertEqual(self.editor.qmd, title_new)
+
+    def test_invalid_pending_switch_needs_discard_then_switches(self):
+        second = self.service.create_dashboard("alice", "Second Dashboard", "local")
+        result = self.editor.handle(
+            {
+                "action": "select_dashboard",
+                "dashboard_id": second.id,
+                "base_revision": self.editor.revision,
+                "pending_qmd": "not: [valid",
+                "discard_local": False,
+            }
+        )
+        self.assertFalse(result["ok"])
+        self.assertTrue(result.get("needs_discard"))
+        self.assertEqual(self.editor.dashboard.id, self.dash.id)
+        result2 = self.editor.handle(
+            {
+                "action": "select_dashboard",
+                "dashboard_id": second.id,
+                "base_revision": self.editor.revision,
+                "pending_qmd": "not: [valid",
+                "discard_local": True,
+            }
+        )
+        self.assertTrue(result2["ok"])
+        self.assertEqual(self.editor.dashboard.id, second.id)
+
+
+class EditorCanvasTests(EditorTestBase):
+    def test_markdown_add_edit_clone_and_delete(self):
+        added = self.editor.handle({"action": "add_markdown", "base_revision": self.editor.revision})
+        self.assertTrue(added["ok"])
+        self.assertEqual(self.editor.selection["type"], "component")
+        self.assertEqual(self.editor.selection["kind"], "markdown")
+        path = self.editor.selection["path"]
+        self.assertIn("New text.", self.editor.qmd)
+        updated = self.editor.handle(
+            {"action": "update_markdown", "path": path, "markdown": "Edited **markdown** text.", "base_revision": self.editor.revision}
+        )
+        self.assertTrue(updated["ok"])
+        self.assertIn("Edited **markdown** text.", self.editor.qmd)
+        self.assertEqual(self.editor.state()["selection"]["markdown"], "Edited **markdown** text.")
+        cloned = self.editor.handle({"action": "clone_selection", "base_revision": self.editor.revision})
+        self.assertTrue(cloned["ok"])
+        self.assertIn("Edited **markdown** text.", self.editor.qmd)
+        sel_state = self.editor.state()["selection"]
+        self.assertIn("copy", (sel_state.get("title") or sel_state.get("label") or "").lower())
+        self.assertEqual(len([i for i in self.editor.state()["view"]["items"] if i["kind"] == "markdown"]), 3)
+        deleted = self.editor.handle({"action": "delete_selection", "base_revision": self.editor.revision})
+        self.assertTrue(deleted["ok"])
+        self.assertIsNone(self.editor.selection)
+        self.assertEqual(len([i for i in self.editor.state()["view"]["items"] if i["kind"] == "markdown"]), 2)
+
+    def test_tabs_add_rename_reorder_move_and_delete(self):
+        before = [t["id"] for t in self.editor.state()["view"]["tabs"]]
+        self.assertEqual(before, ["overview"])
+        self.assertTrue(self.editor.handle({"action": "tab_add", "base_revision": self.editor.revision})["ok"])
+        tabs = [t["id"] for t in self.editor.state()["view"]["tabs"]]
+        self.assertEqual(len(tabs), 2)
+        new_tab = tabs[1]
+        self.assertEqual(self.editor.active_tab, new_tab)
+        self.assertTrue(self.editor.handle({"action": "tab_rename", "tab_id": "overview", "title": "Main", "base_revision": self.editor.revision})["ok"])
+        self.assertEqual(self.tab(id="overview")["title"], "Main")
+        self.assertTrue(self.editor.handle({"action": "tab_reorder", "tab_id": new_tab, "to_index": 0, "base_revision": self.editor.revision})["ok"])
+        self.assertEqual([t["id"] for t in self.editor.state()["view"]["tabs"]][0], new_tab)
+        # Move a component from overview to the other tab.
+        item = self.item(kind="markdown")
+        self.editor.select_component(path=item["path"])
+        self.assertTrue(self.editor.handle({"action": "move_to_tab", "tab_id": new_tab, "base_revision": self.editor.revision})["ok"])
+        target_tab = self.tab(id=new_tab)
+        overview_tab = self.tab(id="overview")
+        self.assertTrue(target_tab["items"])
+        self.assertNotIn(item["title"], [i["title"] for i in overview_tab["items"]])
+        self.assertIn(item["title"], [i["title"] for i in target_tab["items"]])
+        # Delete a tab that has an item.
+        self.assertTrue(self.editor.handle({"action": "tab_delete", "tab_id": new_tab, "base_revision": self.editor.revision})["ok"])
+        self.assertEqual([t["id"] for t in self.editor.state()["view"]["tabs"]], ["overview"])
+        # Last tab cannot be deleted.
+        last = self.editor.handle({"action": "tab_delete", "tab_id": "overview", "base_revision": self.editor.revision})
+        self.assertFalse(last["ok"])
+
+    def test_clone_input_creates_new_param_and_placeholder(self):
+        self.set_qmd(RICH_QMD)
+        self.editor.select_input("region")
+        cloned = self.editor.handle({"action": "clone_selection", "base_revision": self.editor.revision})
+        self.assertTrue(cloned["ok"], cloned)
+        params = self.editor.state()["view"]["params"]
+        self.assertIn("region_copy", params)
+        self.assertEqual(params["region_copy"]["type"], "select")
+        self.assertIn('param="region_copy"', self.editor.qmd)
+        self.assertEqual(self.editor.selection, {"type": "input", "name": "region_copy"})
+        deleted = self.editor.handle({"action": "delete_selection", "base_revision": self.editor.revision})
+        self.assertTrue(deleted["ok"], deleted)
+        self.assertNotIn("region_copy", self.editor.state()["view"]["params"])
+        self.assertNotIn('param="region_copy"', self.editor.qmd)
+
+    def test_canvas_move_updates_placement(self):
+        item = self.item(kind="markdown")
+        result = self.editor.handle(
+            {"action": "canvas_move", "path": item["path"], "col": 3, "row": 1, "w": 4, "h": 2, "base_revision": self.editor.revision}
+        )
+        self.assertTrue(result["ok"])
+        moved = self.item(path=item["path"])
+        self.assertEqual(moved["placement"], {"col": 3, "row": 1, "w": 4, "h": 2})
+        self.assertEqual(self.editor.selection.get("path"), item["path"])
+
+
+class EditorFocusAndChatTests(EditorTestBase):
+    def test_focus_prompts_for_plot_kpi_input_and_intents(self):
+        self.set_qmd(RICH_QMD)
+        plot = self.item(kind="plot", id="region_bars")
+        self.editor.select_component(path=plot["path"])
+        prompt = self.editor.focus_prompt()
+        self.assertIn("region_bars", prompt)
+        self.assertIn(plot["path"], prompt)
+        self.assertIn("VISUALISE region AS x", prompt)
+        self.assertIn('"sales"', prompt)
+        self.assertIn("Related definitions", prompt)
+        kpi = self.item(kind="kpi", metric="total_revenue")
+        self.editor.select_component(path=kpi["path"])
+        kprompt = self.editor.focus_prompt()
+        self.assertIn("total_revenue", kprompt)
+        self.assertIn("metrics", kprompt)
+        self.assertIn("round(sum(revenue), 0)", kprompt)
+        self.editor.select_input("region")
+        iprompt = self.editor.focus_prompt()
+        self.assertIn("input parameter", iprompt)
+        self.assertIn("params.region", iprompt)
+        self.assertIn('"type": "select"', iprompt)
+        for kind in ("plot", "table", "kpi", "input"):
+            self.editor.start_intent(kind)
+            self.assertIn(f"Add {kind}", self.editor.focus_prompt())
+        self.editor.clear_selection()
+        self.assertEqual(self.editor.focus_prompt(), "")
+
+    def test_selection_span_jumps_match_qmd(self):
+        self.set_qmd(RICH_QMD)
+        self.editor.select_input("region")
+        state = self.editor.state()
+        self.assertIsNotNone(state["selection"]["span"])
+        self.assertEqual(state["selection"]["name"], "region")
+        self.assertGreater(state["selection"]["span"]["start_line"], 0)
+        plot = self.item(kind="plot", id="region_bars")
+        self.editor.select_component(path=plot["path"])
+        span = self.editor.state()["selection"]["span"]
+        self.assertIsInstance(span, dict)
+        self.assertLess(span["start_offset"], span["end_offset"])
+        self.assertIn("region_bars", self.editor.qmd.encode("utf-8")[span["start_offset"]:span["end_offset"]].decode("utf-8"))
+
+    def test_chat_creation_intent_creates_component_selects_it_and_undoes_as_one_step(self):
+        self.handler.responses = [
+            LlmResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="q2dash_apply_operation",
+                        arguments=json.dumps(
+                            {
+                                "operation": {
+                                    "op": "add_item",
+                                    "kind": "plot",
+                                    "id": "new_chart",
+                                    "title": "New chart",
+                                    "tab_id": "overview",
+                                    "query": "SELECT 1 AS x, 1 AS y\nVISUALISE x AS x, y AS y DRAW bar",
+                                }
+                            }
+                        ),
+                    )
+                ]
+            ),
+            LlmResponse(content="Added the chart using model sales."),
+        ]
+        before = self.editor.qmd
+        self.editor.start_intent("plot")
+        result = self.editor.handle({"action": "chat", "text": "Add a simple chart"})
+        self.assertTrue(result["ok"], result)
+        system = self.llm.calls[0]["messages"][0]["content"]
+        self.assertIn("Add plot", system)
+        self.assertIn("Focused editing context", system)
+        self.assertIn("new_chart", self.editor.qmd)
+        self.assertEqual(self.editor.selection["kind"], "plot")
+        self.assertEqual(self.editor.selection["id"], "new_chart")
+        self.assertIn("Added the chart", self.editor.messages[-1].content)
+        # The whole chat turn is one undo step and keeps the transcript.
+        undo = self.editor.handle({"action": "undo", "base_revision": self.editor.revision})
+        self.assertTrue(undo["ok"])
+        self.assertEqual(self.editor.qmd, before)
+        self.assertTrue(any("Added the chart" in m.content for m in self.editor.messages))
+
+    def test_chat_creation_intent_for_kpi_and_input_selects_new_target(self):
+        self.set_qmd(RICH_QMD)
+        self.handler.responses = [
+            LlmResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="k1",
+                        name="q2dash_apply_operation",
+                        arguments=json.dumps(
+                            {
+                                "operation": {
+                                    "op": "add_item",
+                                    "kind": "kpi",
+                                    "id": "kpi_new",
+                                    "title": "New total",
+                                    "metric": "total_revenue",
+                                    "tab_id": "overview",
+                                }
+                            }
+                        ),
+                    )
+                ]
+            ),
+            LlmResponse(content="Added the KPI using metric total_revenue."),
+        ]
+        self.editor.start_intent("kpi")
+        result = self.editor.handle({"action": "chat", "text": "Add a total revenue KPI"})
+        self.assertTrue(result["ok"], result)
+        self.assertIn("Add kpi", self.llm.calls[0]["messages"][0]["content"])
+        self.assertEqual(self.editor.selection["kind"], "kpi")
+        self.assertEqual(self.editor.selection["id"], "kpi_new")
+        self.assertEqual(self.editor.state()["selection"]["metric"], "total_revenue")
+
+        self.handler.responses = [
+            LlmResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="i1",
+                        name="q2dash_apply_operation",
+                        arguments=json.dumps(
+                            {
+                                "operation": {
+                                    "op": "upsert_param",
+                                    "name": "segment",
+                                    "param": {"type": "select", "label": "Segment", "choices": ["A", "B"], "default": "A"},
+                                }
+                            }
+                        ),
+                    )
+                ]
+            ),
+            LlmResponse(content="Added the Segment input."),
+        ]
+        self.editor.start_intent("input")
+        result = self.editor.handle({"action": "chat", "text": "Add a segment filter"})
+        self.assertTrue(result["ok"], result)
+        self.assertIn("Add input", self.llm.calls[-2]["messages"][0]["content"])
+        self.assertEqual(self.editor.selection["type"], "input")
+        self.assertEqual(self.editor.selection["name"], "segment")
+        state = self.editor.state()
+        self.assertEqual(state["selection"]["label"], "Segment")
+        self.assertIsNotNone(state["selection"]["span"])
+
+    def test_focused_chat_passes_component_context(self):
+        self.set_qmd(RICH_QMD)
+        plot = self.item(kind="plot", id="region_bars")
+        self.editor.select_component(path=plot["path"])
+        self.handler.responses = [LlmResponse(content="Focused reply.")]
+        ok = self.editor.handle({"action": "chat", "text": "change its title"})
+        self.assertTrue(ok["ok"])
+        system = self.llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("Focused editing context", system)
+        self.assertIn("region_bars", system)
+        self.assertIn("sales", system)
+        self.assertIn("region_pick", system)
+
+
+class EditorSuggestionTests(EditorTestBase):
+    def test_suggestions_are_bounded_valid_applied_atomically_and_staleness_is_checked(self):
+        self.set_qmd(RICH_QMD)
+        result = self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})
+        self.assertTrue(result["ok"])
+        suggestions = self.editor.state()["suggestions"]
+        self.assertGreaterEqual(len(suggestions), 1)
+        self.assertLessEqual(len(suggestions), 3)
+        for suggestion in suggestions:
+            self.assertTrue(suggestion["ops"])
+            self.assertFalse(suggestion["stale"])
+            self.assertEqual(suggestion["base_revision"], self.editor.revision)
+        first = suggestions[0]
+        before = self.editor.qmd
+        applied = self.editor.handle({"action": "apply_suggestion", "id": first["id"], "base_revision": self.editor.revision})
+        self.assertTrue(applied["ok"], applied)
+        self.assertNotEqual(self.editor.qmd, before)
+        self.assertEqual(len(self.editor.undo_stack), 1)
+        self.assertEqual(len(self.editor.state()["suggestions"]), len(suggestions) - 1)
+        undo = self.editor.handle({"action": "undo", "base_revision": self.editor.revision})
+        self.assertTrue(undo["ok"])
+        self.assertEqual(self.editor.qmd, before)
+        # A subsequent edit makes existing cards stale; re-applying is rejected.
+        result = self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})
+        self.assertTrue(result["ok"])
+        suggestions = self.editor.state()["suggestions"]
+        self.assertGreaterEqual(len(suggestions), 1)
+        stale_id = suggestions[0]["id"]
+        self.editor.commit_operation({"op": "set_title", "title": "Changed title"}, self.editor.revision)
+        state_suggestions = self.editor.state()["suggestions"]
+        self.assertTrue(all(s["stale"] for s in state_suggestions if s["id"] == stale_id))
+        stale = self.editor.handle({"action": "apply_suggestion", "id": stale_id, "base_revision": self.editor.revision})
+        self.assertFalse(stale["ok"])
+        self.assertIn("stale", stale["error"].lower())
+
+    def test_dismiss_suggestion_does_not_change_qmd(self):
+        self.set_qmd(RICH_QMD)
+        self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})
+        suggestions = self.editor.state()["suggestions"]
+        self.assertTrue(suggestions)
+        before = self.editor.qmd
+        result = self.editor.handle({"action": "dismiss_suggestion", "id": suggestions[0]["id"]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.editor.qmd, before)
+        self.assertEqual(len(self.editor.state()["suggestions"]), len(suggestions) - 1)
+
+    def test_input_suggestion_wires_unused_param_to_model(self):
+        qmd = RICH_QMD.replace("WHERE ({{params.region}} = 'all' OR region = {{params.region}})", "WHERE 1 = 1")
+        self.set_qmd(qmd)
+        self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})
+        suggestions = self.editor.state()["suggestions"]
+        self.assertTrue(suggestions)
+        titles = " ".join(s["title"] for s in suggestions).lower()
+        self.assertIn("filter sales with input region", titles)
+        selected = next(s for s in suggestions if "input region" in s["title"].lower())
+        applied = self.editor.handle({"action": "apply_suggestion", "id": selected["id"], "base_revision": self.editor.revision})
+        self.assertTrue(applied["ok"], applied)
+        self.assertIn("{{params.region}}", self.editor.qmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

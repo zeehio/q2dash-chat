@@ -1,7 +1,7 @@
 # Dashboard editor and focused chat
 
-Status: **agreed design specification**. The current app code is being migrated
-to this design; see [ADR 0008](adr/0008-qmd-first-canvas-editor.md) and
+Status: **implemented behaviour specification**. See
+[ADR 0008](adr/0008-qmd-first-canvas-editor.md) and
 [ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md).
 
 This document is the behaviour specification for the q2dash-chat editor: the
@@ -136,8 +136,9 @@ mutation queue.
 A compact bar for the selected component or input offers only:
 
 - **Go to code**: focuses the QMD panel at the target's block.
-- **Move to tab…**: lists the dashboard's tabs and moves the target to the
-  chosen tab.
+- **Move to tab…**: for components, lists the dashboard's other tabs and moves
+  the target to the chosen tab. Inputs are global sidebar parameters, so this
+  action is hidden for them.
 - **Clone**: duplicates the target in the same tab, placed next to the
   original using q2dash's push-down placement. The clone gets a new unique id
   (or parameter name for inputs), a copy title/label, and keeps the same
@@ -245,13 +246,14 @@ control.
   remaining tab can never be deleted.
 - The operations are `add_tab`, `rename_tab`, `reorder_tab` and `delete_tab`.
 
-Moving a component or input to another tab:
+Moving a component to another tab:
 
-- Drag it onto a tab title (hovering about 500 ms activates that tab), or use
-  **Move to tab…** from the selection bar.
+- Drag it onto a tab title (the tab title highlights as the drop target), or
+  use **Move to tab…** from the selection bar.
 - On drop/selection the target is appended to the end of the destination tab,
   keeping its width and height; it can then be repositioned there.
-- This uses `move_item`.
+- This uses `move_item`. Inputs are global sidebar parameters and are not
+  moved between tabs.
 
 ### 6.4 Moving and resizing
 
@@ -459,7 +461,8 @@ switching dashboards:
     undoable; plot/table/KPI titles and KPI metrics are edited via chat or QMD.
 12. **Tabs**: adding, renaming (title only), reordering, deleting (with
     confirmation, never the last tab, implicit page materialized) and moving
-    components/inputs across tabs work and update the QMD accordingly.
+    components across tabs (tab drop or **Move to tab…**) work and update the
+    QMD accordingly; inputs are global sidebar parameters.
 13. **Suggestions**: after a structural change, and on **Suggest interactions**,
     at most three validated suggestions appear as Apply/Dismiss cards; Apply is
     atomic and one undo step, Dismiss changes nothing, and a stale card cannot

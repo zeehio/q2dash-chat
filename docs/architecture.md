@@ -9,8 +9,7 @@ Editor behaviour — the QMD-first Canvas, the full-QMD source panel, focused
 chat, interaction suggestions, tabs, undo and conflict handling — is specified
 in [`docs/editor.md`](editor.md), [ADR 0008](adr/0008-qmd-first-canvas-editor.md)
 and [ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md). The
-editor sections below describe the agreed architecture; implementation is in
-progress.
+editor sections below describe the implemented architecture.
 
 ## Configuration axes
 

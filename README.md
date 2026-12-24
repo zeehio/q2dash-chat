@@ -53,10 +53,10 @@ and can export a Shiny bundle to a folder for another process to publish.
 - Credentials stay in environment variables/Connect integrations; they are
   never persisted in QMDs, app records, chat history or logs.
 
-## Editor design (agreed, implementation in progress)
+## Editor: QMD-first Canvas and focused chat
 
-The editor moves to a right-hand chat sidebar around a central **Canvas** with
-an **Edit / Interact** toggle, plus a collapsible source panel showing the
+The app uses a right-hand chat sidebar around a central **Canvas** with an
+**Edit / Interact** toggle, plus a collapsible source panel showing the
 complete QMD with line numbers. The Working Draft stays the single source of
 truth: Canvas edits, code edits, chat tool calls and applied suggestions all go
 through one revision-checked commit pipeline with unified undo. The Canvas

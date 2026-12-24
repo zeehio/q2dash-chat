@@ -486,7 +486,13 @@ class ChatService:
             return {"ok": False, "error": error or "live preview unavailable"}
         return self.bridge.live_event(handle, event)
 
-    def _system_prompt(self, dashboard: Dashboard, catalog: CatalogService, source: DataSourceConfig) -> str:
+    def _system_prompt(
+        self,
+        dashboard: Dashboard,
+        catalog: CatalogService,
+        source: DataSourceConfig,
+        focus_prompt: str = "",
+    ) -> str:
         directory: list[dict[str, Any]] = []
         try:
             directory = catalog.directory_summary()
@@ -500,18 +506,19 @@ class ChatService:
                 pinned_lines.append(f"{full_name}: metadata unavailable ({exc})")
         pinned = "\n".join(pinned_lines) if pinned_lines else "(none yet)"
         directory_text = json.dumps(directory, ensure_ascii=False)
-        return "\n\n".join(
-            [
-                "You are q2dash-chat, a dashboard authoring assistant.",
-                f"Dashboard data source: {source.name} (SQL dialect: {source_dialect(source)}). Inspect metadata before writing SQL. For SQLite, metadata tools use catalog/schema `main` (and describe_table accepts main.main.table or main.table), but SQL should reference tables as bare names or main.table (not main.main.table). For catalog databases use catalog.schema.table.",
-                "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Before choosing a plot type, axis ordering or label rotation, call profile_table to inspect distinct counts, top/low-cardinality values, nulls and max label lengths. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
-                "## q2dash Skill\n" + self.skill(),
-                "## Accessible catalogs and schemas (directory cache; use tools for tables)\n" + directory_text,
-                "## Pinned tables (compact schema context)\n" + pinned,
-                "## Current dashboard\n"
-                + f"Name: {dashboard.name}\nOwner: {dashboard.owner}\nWorking source length: {len(dashboard.working_qmd)} characters. Call q2dash_get_dashboard to inspect the full source.",
-            ]
-        )
+        parts = [
+            "You are q2dash-chat, a dashboard authoring assistant.",
+            f"Dashboard data source: {source.name} (SQL dialect: {source_dialect(source)}). Inspect metadata before writing SQL. For SQLite, metadata tools use catalog/schema `main` (and describe_table accepts main.main.table or main.table), but SQL should reference tables as bare names or main.table (not main.main.table). For catalog databases use catalog.schema.table.",
+            "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Before choosing a plot type, axis ordering or label rotation, call profile_table to inspect distinct counts, top/low-cardinality values, nulls and max label lengths. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
+            "## q2dash Skill\n" + self.skill(),
+            "## Accessible catalogs and schemas (directory cache; use tools for tables)\n" + directory_text,
+            "## Pinned tables (compact schema context)\n" + pinned,
+            "## Current dashboard\n"
+            + f"Name: {dashboard.name}\nOwner: {dashboard.owner}\nWorking source length: {len(dashboard.working_qmd)} characters. Call q2dash_get_dashboard to inspect the full source.",
+        ]
+        if focus_prompt:
+            parts.append("## Focused editing context\n" + focus_prompt)
+        return "\n\n".join(parts)
 
     @staticmethod
     def _json_tool_call(content: str) -> ToolCall | None:
@@ -541,6 +548,7 @@ class ChatService:
         headers: dict[str, str] | None = None,
         session_token: str | None = None,
         request_id: str | None = None,
+        focus_prompt: str | None = None,
     ) -> TurnResult:
         text = text.strip()
         if not text:
@@ -554,7 +562,9 @@ class ChatService:
         catalog = self.catalog_factory(source, databricks_token or "")
         request_id = request_id or uuid.uuid4().hex
         history = self.store.list_messages(dashboard_id, user, limit=self.config.history_limit)
-        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt(dashboard, catalog, source)}]
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._system_prompt(dashboard, catalog, source, focus_prompt or "")}
+        ]
         for message in history:
             if message.role in ("user", "assistant") and message.content:
                 llm_messages.append({"role": message.role, "content": message.content})

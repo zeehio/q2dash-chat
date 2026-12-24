@@ -23,3 +23,6 @@ all = ["databricks-sdk", "posit-sdk", "rsconnect-python"]
 
 [tool.setuptools.packages.find]
 include = ["q2dash_chat*"]
+
+[tool.setuptools.package-data]
+q2dash_chat = ["assets/*"]
