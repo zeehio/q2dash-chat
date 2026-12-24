@@ -1,74 +1,139 @@
 # Architecture
 
+q2dash-chat is built from five independent configuration axes (see
+[ADR 0001](adr/0001-configuration-axes.md)): **auth mode**, **publisher**,
+**app backend**, **LLM provider** and **named dashboard data sources**. The
+domain vocabulary is in [`GLOSSARY.md`](../GLOSSARY.md).
+
+## Configuration axes
+
+- `Q2DASH_AUTH=connect|header|local`: `connect` uses Connect user headers and
+  viewer session tokens; `header` trusts an explicit `Q2DASH_USER_HEADER`;
+  `local` uses a configured single user (`Q2DASH_USER`, default `local`).
+- `Q2DASH_PUBLISHER=connect|none`: Connect publishing or local bundle export.
+- `Q2DASH_APP_BACKEND=sql|databricks`: SQLAlchemy **App Database** + local
+  **App Files** folder, or Unity Catalog tables + volume.
+- `Q2DASH_LLM_PROVIDER=openai_compatible|databricks`: generic OpenAI-compatible
+  endpoint or Databricks Model Serving gateway.
+- `Q2DASH_DATA_SOURCES`: named **Sources** each dashboard selects from.
+
+Selectors are explicit; there is no legacy translation layer. Databricks
+viewer sources, the Databricks app backend and the Databricks LLM provider
+require `Q2DASH_AUTH=connect`.
+
 ## Request flow
 
-1. A Connect user opens the Shiny app. The app reads the viewer identity from
-   `Q2DASH_USER_HEADER` (default `X-Forwarded-User`, fallback `REMOTE_USER`)
-   and the viewer session token from `Posit-Connect-User-Session-Token`.
-2. The viewer's Databricks OAuth token is obtained through the Connect
-   Databricks Viewer integration (`posit-sdk` credential exchange). Missing
-   integration/token/permissions raise an explicit error immediately; there
-   is no service-account fallback.
-3. The dashboards table (filtered by `owner` or `editors`) drives the sidebar.
-   The selected dashboard's `chat_messages` and `working_qmd` are loaded.
-4. A chat turn builds a system prompt containing the q2dash Skill, the cached
-   catalog/schema directory, compact pinned-table schemas and dashboard
-   metadata. The Databricks LLM gateway is called with tool definitions and
-   request tags `{"app": ..., "user": ...}`.
-5. Tool calls run with viewer-scoped credentials:
+1. `app.py` builds the Shiny app (`q2dash_chat.app.create_app`). On each
+   session, `default_service_factory` constructs the configured store, catalog
+   factory, LLM provider and publisher.
+2. The viewer identity is resolved by `identity.resolve_user` per the auth mode.
+3. The dashboards table/list drives the sidebar. The selected dashboard's
+   chat messages and `working_qmd` are loaded from the configured
+   **App Backend**.
+4. A chat turn resolves the dashboard's named **Source** and in-memory
+   credentials (`sources.source_credentials`):
+   - `auth=env`: `${VAR}` placeholders in the reader/SQLAlchemy URL are expanded
+     from the environment; catalog metadata comes from SQLAlchemy Inspector
+     (`sqlcatalog.SqlAlchemyCatalogClient`).
+   - `auth=connect_databricks_viewer`: the viewer's Connect Databricks OAuth
+     token is injected as `DATABRICKS_TOKEN`; catalog metadata comes from the
+     existing `SdkCatalogClient`.
+5. The system prompt contains the q2dash Skill, the source name and SQL dialect
+   (resolved with sqlglot), the catalog/schema directory, compact pinned-table
+   schemas and dashboard metadata. `Q2DASH_LLM_PROVIDER` selects either
+   `OpenAiCompatibleLlmProvider` or `DatabricksLlmGateway`.
+6. Tool calls run with the source credentials:
    - metadata: `list_catalogs`, `list_schemas`, `list_tables`,
      `load_table_context`, `describe_table`, `unpin_table`;
-   - q2dash (through the `q2dash` PyPI wheel): inspect, `q2dash_apply_operation`,
-     `q2dash_set_source`, live validation.
+   - q2dash (installed `q2dash==0.1.4` wheel): inspect,
+     `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed
-   descriptions/comments are fetched only when explicitly requested.
-6. After the turn the working QMD and pinned tables are updated on the
-   dashboard row and user/assistant/compact-tool-trace rows are batch-inserted
-   into `chat_messages`. No autosave versions are created.
-7. The preview pane calls `q2dash.export_dashboard` (the installed q2dash
-   wheel) with the viewer's `${DATABRICKS_TOKEN}`, the tables pinned/referenced
-   by the dashboard, and a 1000-row cap per table. The resulting self-contained
-   HTML (embedded runtime + bounded extracts) is rendered in a
-   `sandbox="allow-scripts"` iframe, so parameters, tabs and chart-click
-   cross-filtering work client-side. Exports are cached per dashboard content
-   hash + credential hash; the published Shiny app still queries live data.
+   descriptions/comments are fetched only when requested.
+7. After the turn the working QMD and pinned tables are updated on the
+   dashboard and user/assistant/compact-tool-trace rows are batch-inserted into
+   `chat_messages`. No autosave versions are created.
+8. The preview pane calls `q2dash.export_dashboard` with the source credentials,
+   only the referenced/pinned tables and a 1000-row cap per table. The preview
+   is cached per dashboard content hash/session token and rendered in a
+   `sandbox="allow-scripts"` iframe.
 
 ## Persistence
 
-Unity Catalog tables:
+**App Database + App Files (`Q2DASH_APP_BACKEND=sql`)**
 
-- `dashboards`: `id, name, slug, owner, editors, volume_path,
-  current_version, working_qmd, pinned_tables, connect_content_guid,
-  connect_content_url, publish_status, created_at, updated_at`.
+- SQLAlchemy tables `dashboards` and `chat_messages` (table names configurable
+  with `Q2DASH_DASHBOARDS_TABLE` / `Q2DASH_CHAT_TABLE`), created on startup with
+  `create_all`; no automatic migrations.
+- `dashboards` columns: `id, name, slug, owner, editors, files_path,
+  current_version, working_qmd, pinned_tables, data_source,
+  connect_content_guid, connect_content_url, publish_status, created_at,
+  updated_at` (`editors`/`pinned_tables` stored as JSON text for portability).
 - `chat_messages`: `id, dashboard_id, created_at, user, role, content,
   tool_name, tool_args, tool_result, request_id`.
+- Immutable QMD versions:
+  `Q2DASH_APP_FILES_DIR/dashboards/<owner>/<slug>/versions/<version>/dashboard.qmd`.
+- `SqlAppStore` (`storage.py`) implements the same `WorkspaceStore` contract as
+  the Databricks adapter. `LocalStore` is a JSON file test helper only.
 
-Unity Catalog volume: immutable Save snapshots at
-`/Volumes/<catalog>/<schema>/<volume>/q2dash/dashboards/<owner>/<slug>/versions/<version>/dashboard.qmd`.
-The volume API supports upload/download/list/delete (no append), so chat
-messages use a Delta table rather than files.
+**Databricks UC + volume (`Q2DASH_APP_BACKEND=databricks`)**
 
-## Publishing
+- The same logical tables in the configured catalog/schema; explicit
+  `Q2DASH_CATALOG`, `Q2DASH_SCHEMA`, `Q2DASH_VOLUME` and warehouse id are
+  required. `setup_sql` renders the DDL. `files_path` points into the volume.
+- All access uses viewer-scoped Databricks tokens from Connect OAuth.
 
-- `Publisher` interface: `LocalBundlePublisher` for development and
-  `ConnectPublisher` for Connect.
-- `ConnectPublisher` creates or updates one Shiny content item per dashboard
-  using the viewer-scoped Connect client (`posit.connect.Client.with_user_session_token`,
-  Connect API Visitor API Key integration). It builds a Connect-ready Shiny
-  bundle with `q2dash.shiny_bundle_python` (the generated app imports the
-  installed `q2dash` wheel and has no bundled `.so`) and deploys with
-  `rsconnect-python`.
-- After deploy it sets the app owner as Connect content `owner` and editors as
-  Connect content `editor`; role assignment failure fails the publish. The
-  content GUID/URL and status are stored on the dashboard row. Editors/owners
-  can then share through the standard Connect UI.
+The app database/files are independent of every dashboard's data source.
+
+## Dashboard data sources
+
+`Q2DASH_DATA_SOURCES` is a JSON map with no default. Each entry has `reader`
+(ggsql URI written into the QMD), `auth` (`env` or
+`connect_databricks_viewer`) and optional `sqlalchemy_url`. Each dashboard
+stores its source name in `data_source`; the creation UI shows a selector only
+when more than one source exists, and a missing source is an explicit error.
+See [ADR 0003](adr/0003-named-dashboard-sources.md).
+
+SQLite catalog metadata is normalized to catalog/schema `main`; `describe_table`
+accepts `main.<table>` or `main.main.<table>`. Other SQL databases expose real
+Inspector names. SQLite is first-class; PostgreSQL/MySQL are supported through
+SQLAlchemy drivers; other dialects are best-effort. SQLAlchemy + sqlglot provide
+dialect detection/normalization; q2dash/ggsql remains the SQL validation and
+rendering engine.
+
+## LLM providers
+
+- `OpenAiCompatibleLlmProvider` (`llm.py`) posts to
+  `<Q2DASH_LLM_BASE_URL>/chat/completions` (or the full URL if it already ends
+  with `/chat/completions`) with `Q2DASH_LLM_MODEL`, bearer
+  `Q2DASH_LLM_API_KEY` and optional `Q2DASH_LLM_HEADERS_JSON`.
+- `DatabricksLlmGateway` keeps the viewer-scoped Model Serving flow and the
+  `Databricks-Ai-Gateway-Request-Tags` header. No local cost ledger exists.
+- See [ADR 0004](adr/0004-llm-providers.md).
+
+## Publishing and preview
+
+- `Q2DASH_PUBLISHER=connect`: `ConnectPublisher` creates/updates Connect content
+  as the viewer through `posit-sdk` and deploys with `rsconnect-python`,
+  mirroring owner/editors to Connect content roles.
+- `Q2DASH_PUBLISHER=none`: Publish is hidden; `ChatService.export_bundle` saves
+  and writes a Shiny bundle to `Q2DASH_EXPORT_DIR/<slug>-<version>/` using
+  `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
+  `shiny\nq2dash==0.1.4\n`). Exporting is not publishing. See
+  [ADR 0006](adr/0006-local-bundle-export.md).
+- Preview runs q2dash's standalone interactive HTML export inside a sandboxed
+  iframe; embedded tables are referenced/pinned only (max 1000 rows/table) and
+  browser SQL executes in SQLite, so dialect-specific functions may not preview
+  even though live validation and the published app query the real source.
 
 ## Extension points
 
-- `WorkspaceStore` (`storage.py`): `MemoryStore`, `LocalStore`,
-  `DatabricksStore`.
-- `Publisher` (`publisher.py`): local and Connect.
-- `LlmProvider` (`llm.py`): Databricks gateway and scripted test provider.
-- `CatalogClient` (`databricks.py`): Databricks SDK and fakes.
+- `WorkspaceStore` (`storage.py`): `SqlAppStore`, `DatabricksStore`; `MemoryStore`
+  and `LocalStore` are test helpers.
+- `CatalogClient` (`sqlcatalog.py` / `databricks.py`): SQLAlchemy Inspector and
+  Databricks SDK adapters.
+- `LlmProvider` (`llm.py`): OpenAI-compatible, Databricks gateway, scripted test
+  provider.
+- `Publisher` (`publisher.py`): Connect publisher, no-op publisher, local bundle
+  publisher (test helper).
 - `DatabricksTokenProvider` / `ConnectClientProvider` (`auth.py`): viewer
-  integrations and explicit development credentials for tests/local runs.
+  integrations; test doubles live in tests.

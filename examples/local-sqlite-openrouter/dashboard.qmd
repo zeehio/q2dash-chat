@@ -1,0 +1,115 @@
+---
+title: "Local Sales Explorer"
+subtitle: "A sample q2dash dashboard for q2dash-chat's local SQLite + OpenRouter setup"
+sources:
+  local:
+    reader: "sqlite:///${Q2DASH_EXAMPLE_DB}"
+dimensions:
+  region: { from: "region" }
+  category: { from: "category" }
+params:
+  region:
+    type: select
+    label: Region
+    from: "SELECT DISTINCT region FROM sales ORDER BY 1"
+    default: North
+selections:
+  region_pick:
+    from: region_bars
+    on: click
+    dimensions: [region]
+    mode: toggle
+    self: highlight
+models:
+  sales:
+    sql: |
+      SELECT region, category, revenue, sale_date
+      FROM sales
+      WHERE ({{params.region}} = 'all' OR region = {{params.region}})
+    filter_by: [region_pick]
+metrics:
+  total_revenue:
+    model: sales
+    expr: "round(sum(revenue), 0)"
+    format: int
+    label: "Total revenue"
+  orders:
+    model: sales
+    expr: "count(*)"
+    format: int
+    label: "Orders"
+---
+
+::: {.sidebar}
+::: {.input param="region"}
+:::
+:::
+
+::: {.tabs}
+::: {.tab id="overview" title="Overview"}
+
+::: {.kpi metric="total_revenue" title="Total revenue" col=1 row=1 w=3 h=2}
+:::
+
+::: {.kpi metric="orders" title="Orders" col=4 row=1 w=3 h=2}
+:::
+
+::: {.card title="Notes" col=7 row=1 w=6 h=2}
+Click a region bar to filter the table and KPIs; click it again or use Clear selections to reset.
+:::
+
+```{ggsql}
+#| id: region_bars
+#| title: "Revenue by region"
+#| col: 1
+#| row: 3
+#| w: 6
+#| h: 6
+SELECT region, SUM(revenue) AS revenue
+FROM {{models.sales}}
+GROUP BY region
+VISUALISE region AS x, revenue AS y DRAW bar
+TITLE
+  x => 'Region',
+  y => 'Revenue'
+```
+
+```{ggsql}
+#| id: category_bars
+#| title: "Revenue by category"
+#| col: 7
+#| row: 3
+#| w: 6
+#| h: 6
+SELECT category, SUM(revenue) AS revenue
+FROM {{models.sales}}
+GROUP BY category
+VISUALISE category AS x, revenue AS y DRAW bar
+TITLE
+  x => 'Category',
+  y => 'Revenue'
+```
+
+:::
+::: {.tab id="data" title="Data"}
+
+```{ggsql}
+#| id: sales_table
+#| title: "Sales by region and category"
+#| col: 1
+#| row: 1
+#| w: 12
+#| h: 6
+SELECT region, category, revenue, sale_date
+FROM {{models.sales}}
+ORDER BY region, category, sale_date
+TABULATE region, category, revenue, sale_date
+TITLE
+  region => 'Region',
+  category => 'Category',
+  revenue => 'Revenue',
+  sale_date => 'Date'
+```
+
+:::
+:::

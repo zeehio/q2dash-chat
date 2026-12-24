@@ -1,29 +1,101 @@
 # Setup and deployment
 
-## 1. Posit Connect admin setup
+q2dash-chat is configured by independent axes. Pick one value for each axis;
+there are no hidden defaults and no legacy-variable translation.
 
-1. Enable/license Connect integrations (Enhanced or Advanced tier).
-2. Create a **Connect API** OAuth integration (`type: connect`) with
-   `max_role: Publisher` so visitors with Publisher role can create/update
-   content as themselves. The manifest requests this integration using
-   `{"type": "connect", "auth_type": "Visitor API Key"}`. If multiple
-   integrations match, set `Q2DASH_CONNECT_INTEGRATION_GUID` to the exact GUID.
-3. Create a **Databricks** OAuth integration with `auth_type: Viewer`. The
-   manifest requests `{"type": "databricks", "auth_type": "Viewer"}`; set
-   `Q2DASH_DATABRICKS_INTEGRATION_GUID` if more than one matches.
-4. Ensure users can log in to the Databricks integration on Connect. App users
-   need Connect Publisher role to publish and Databricks permissions to the
-   workspace volume/tables, LLM serving endpoint and data tables they use.
+| Axis | Variable | Values | Notes |
+| --- | --- | --- | --- |
+| Auth mode | `Q2DASH_AUTH` | `connect`, `header`, `local` | How the current user is identified |
+| Publisher | `Q2DASH_PUBLISHER` | `connect`, `none` | `connect` publishes to Posit Connect; `none` hides Publish and enables local bundle export |
+| App backend | `Q2DASH_APP_BACKEND` | `sql`, `databricks` | Where dashboards, chat messages and versions are stored |
+| LLM provider | `Q2DASH_LLM_PROVIDER` | `openai_compatible`, `databricks` | Where chat completions and tool calls go |
+| Dashboard sources | `Q2DASH_DATA_SOURCES` | JSON map | Required; named SQL sources each dashboard can use |
 
-The app uses only these viewer-scoped integrations for production; it refuses
-to fall back to service-account or static Databricks credentials.
+`Q2DASH_PUBLISHER=connect`, `Q2DASH_APP_BACKEND=databricks`,
+`Q2DASH_LLM_PROVIDER=databricks` and sources with
+`auth=connect_databricks_viewer` require `Q2DASH_AUTH=connect`.
 
-## 2. Databricks workspace objects
+## 1. Local mode: SQLite app database + local folder + OpenRouter
 
-The app has **no default catalog, schema or volume names**. Set
-`Q2DASH_CATALOG`, `Q2DASH_SCHEMA` and `Q2DASH_VOLUME` explicitly first, then
-generate the DDL for those names and run it once in Databricks (for example
-with a SQL warehouse or `databricks sql`):
+The runnable example is in
+[`examples/local-sqlite-openrouter/`](../examples/local-sqlite-openrouter/).
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-local.txt
+# Copy and edit the example environment (absolute paths + your OpenRouter key)
+cp examples/local-sqlite-openrouter/env.example /tmp/q2dash-chat.env
+# edit /tmp/q2dash-chat.env, then:
+set -a; . /tmp/q2dash-chat.env; set +a
+shiny run app.py --host 127.0.0.1 --port 8000
+```
+
+Required variables for this configuration:
+
+- `Q2DASH_AUTH=local`, `Q2DASH_PUBLISHER=none`, `Q2DASH_APP_BACKEND=sql`,
+  `Q2DASH_LLM_PROVIDER=openai_compatible`.
+- `Q2DASH_APP_DB_URL` — SQLAlchemy URL for the **app database**
+  (`sqlite:////absolute/path/app.sqlite`, `postgresql+psycopg://...`,
+  `mysql+pymysql://...`). Required; no default. The app creates missing
+  `dashboards` and `chat_messages` tables on startup (`create_all`; no
+  automatic migrations).
+- `Q2DASH_APP_FILES_DIR` — absolute folder for app-owned files. Required; no
+  default. Versions live at
+  `Q2DASH_APP_FILES_DIR/dashboards/<owner>/<slug>/versions/<version>/dashboard.qmd`.
+- `Q2DASH_LLM_BASE_URL`, `Q2DASH_LLM_MODEL`, `Q2DASH_LLM_API_KEY` — for example
+  OpenRouter: `https://openrouter.ai/api/v1`, a tool-capable model, and your
+  OpenRouter API key. Optional `Q2DASH_LLM_HEADERS_JSON` adds headers (for
+  example `{"HTTP-Referer":"https://myapp.example","X-Title":"q2dash-chat"}`).
+- `Q2DASH_DATA_SOURCES` — named dashboard data sources (see section 4).
+- Optional: `Q2DASH_USER` (default `local` when `Q2DASH_AUTH=local`),
+  `Q2DASH_EXPORT_DIR` (enables “Export bundle”), `Q2DASH_EXPORT_REQUIREMENTS`
+  (default `shiny\nq2dash==0.1.4\n`), `Q2DASH_LLM_MAX_TOKENS`,
+  `Q2DASH_MAX_TOOL_ROUNDS`, `Q2DASH_HISTORY_LIMIT`, `Q2DASH_APP_NAME`.
+
+## 2. Posit Connect without Databricks
+
+Use this when Connect hosts the app and publishes dashboards, but app state,
+dashboard data and LLM calls use non-Databricks services.
+
+1. Copy the manifest template **before** deploying: `cp
+   manifest.no-databricks.json manifest.json`. It requests only the Connect API
+   integration (`auth_type: Visitor API Key`) needed by Publish. There is no
+   default `manifest.json` in the repository on purpose.
+2. On Connect, create a **Connect API** OAuth integration with
+   `max_role: Publisher` so visitors with Publisher role can publish as
+   themselves. Set `Q2DASH_CONNECT_INTEGRATION_GUID` if more than one matches.
+3. Configure the app environment:
+   `Q2DASH_AUTH=connect`, `Q2DASH_PUBLISHER=connect`, `Q2DASH_APP_BACKEND=sql`,
+   `Q2DASH_LLM_PROVIDER=openai_compatible` (or `databricks`), `Q2DASH_APP_DB_URL`,
+   `Q2DASH_APP_FILES_DIR`, `Q2DASH_DATA_SOURCES`, LLM variables, and optional
+   `Q2DASH_USER_HEADER` (default `X-Forwarded-User`), `CONNECT_SERVER`,
+   `Q2DASH_APP_NAME`.
+4. Install `requirements.txt` (includes `posit-sdk`, `rsconnect-python`,
+   `databricks-sdk`, `sqlalchemy`, `sqlglot` and pinned `q2dash==0.1.4`) and
+   deploy with a tool that respects `manifest.json`.
+
+**Persistence warning:** Posit Connect content filesystems can be reset on
+redeploy or process restart and are not shared across workers. SQLite and a
+local folder work for local development/demos, but production Connect
+deployments should use an external app database (PostgreSQL/MySQL via
+`Q2DASH_APP_DB_URL`) and a persistent mounted folder for `Q2DASH_APP_FILES_DIR`
+(and `Q2DASH_EXPORT_DIR` if used). q2dash-chat does not assume otherwise.
+
+Publishing requires the viewer to have Connect Publisher role; viewers can
+chat, edit and preview. Role assignment (`owner`/`editor`) is mirrored to
+Connect content permissions and failure fails the publish explicitly.
+
+## 3. Posit Connect with Databricks (viewer-scoped)
+
+Use this for the full Databricks + Connect setup; all Databricks access uses
+the viewer's OAuth tokens from Connect integrations.
+
+1. Copy the Databricks manifest template: `cp manifest.databricks.json
+   manifest.json`. It requests both `connect` (Visitor API Key) and `databricks`
+   (Viewer) integrations. Set `Q2DASH_CONNECT_INTEGRATION_GUID` or
+   `Q2DASH_DATABRICKS_INTEGRATION_GUID` if integrations are ambiguous.
+2. Create the workspace objects explicitly — there are no default catalog,
+   schema or volume names:
 
 ```sh
 export Q2DASH_CATALOG=my_catalog
@@ -32,59 +104,135 @@ export Q2DASH_VOLUME=my_volume
 python -m q2dash_chat.setup_sql > setup.sql
 ```
 
-`Q2DASH_DASHBOARDS_TABLE` and `Q2DASH_CHAT_TABLE` optionally override the
-two table names inside that schema (defaults `dashboards`, `chat_messages`).
-The generated script creates the schema, volume and both tables with the
-configured names. Grant the app user group:
+Run `setup.sql` once in Databricks (SQL warehouse or `databricks sql`). It
+creates the schema, volume, and `dashboards` / `chat_messages` tables with the
+configured names (`Q2DASH_DASHBOARDS_TABLE`, `Q2DASH_CHAT_TABLE` optionally
+override table names). Grant the app user `USE CATALOG`, `USE SCHEMA`,
+`SELECT`/`MODIFY` on both tables and `READ VOLUME`/`WRITE VOLUME` on the volume.
+The app also runs `CREATE TABLE IF NOT EXISTS` and requires the volume root
+`/Volumes/<catalog>/<schema>/<volume>/q2dash` to exist.
 
-- `USE CATALOG`, `USE SCHEMA` on the workspace schema;
-- `SELECT`, `MODIFY` on the dashboards and chat messages tables;
-- `READ VOLUME`, `WRITE VOLUME` on the volume.
+3. Configure the app environment:
 
-The app also runs `CREATE TABLE IF NOT EXISTS` for the two tables and requires
-the configured volume root to exist (`/Volumes/<catalog>/<schema>/<volume>/q2dash`).
+- `Q2DASH_AUTH=connect`, `Q2DASH_PUBLISHER=connect`,
+  `Q2DASH_APP_BACKEND=databricks`, `Q2DASH_LLM_PROVIDER=databricks`.
+- `Q2DASH_CATALOG`, `Q2DASH_SCHEMA`, `Q2DASH_VOLUME`,
+  `Q2DASH_DATABRICKS_WAREHOUSE_ID` (or `DATABRICKS_WAREHOUSE_ID`),
+  `DATABRICKS_HOST`, `DATABRICKS_LLM_ENDPOINT`.
+- `Q2DASH_DATA_SOURCES` with a source whose `auth` is
+  `connect_databricks_viewer`, for example:
 
-## 3. App environment variables
-
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `Q2DASH_CATALOG`, `Q2DASH_SCHEMA`, `Q2DASH_VOLUME` | yes (required, no defaults) | Workspace storage location |
-| `Q2DASH_DASHBOARDS_TABLE`, `Q2DASH_CHAT_TABLE` | optional | Table names (defaults `dashboards`, `chat_messages`) |
-| `DATABRICKS_HOST` | yes | Workspace URL |
-| `Q2DASH_DATABRICKS_WAREHOUSE_ID` (or `DATABRICKS_WAREHOUSE_ID`) | yes | SQL warehouse for workspace table statements |
-| `DATABRICKS_LLM_ENDPOINT` | yes | Serving endpoint name (or full `https://...` URL) used for chat completions |
-| `Q2DASH_APP_NAME` | optional | Sent in the AI Gateway request tags (default `q2dash-chat`) |
-| `Q2DASH_DATABRICKS_SOURCE_URI` | optional | Source URI template written into new dashboards (uses `${DATABRICKS_TOKEN}`); defaults to host/http path if `Q2DASH_DATABRICKS_HTTP_PATH` is set, otherwise `sqlite://:memory:` |
-| `Q2DASH_USER_HEADER` | optional | Header carrying the Connect username (default `X-Forwarded-User`, fallback `REMOTE_USER`) |
-| `Q2DASH_CONNECT_INTEGRATION_GUID`, `Q2DASH_DATABRICKS_INTEGRATION_GUID` | optional | Disambiguate integrations when multiple are associated |
-| `Q2DASH_LLM_MAX_TOKENS`, `Q2DASH_MAX_TOOL_ROUNDS`, `Q2DASH_HISTORY_LIMIT` | optional | LLM loop limits |
-| `Q2DASH_DEV_DATABRICKS_TOKEN`, `Q2DASH_DEV_CONNECT_API_KEY`, `Q2DASH_DEV_USER`, `Q2DASH_LOCAL_ROOT` | local only | Development fallbacks; do not set in production |
-
-Every LLM request sends:
-
-```
-Databricks-Ai-Gateway-Request-Tags: {"app": "<Q2DASH_APP_NAME>", "user": "<connect-username>"}
+```json
+{
+  "warehouse": {
+    "reader": "databricks://token:${DATABRICKS_TOKEN}@host/sql/1.0/warehouses/<id>?catalog=main&schema=retail",
+    "auth": "connect_databricks_viewer"
+  }
+}
 ```
 
-The app keeps no local usage/cost ledger; FinOps can use Databricks AI Gateway
-usage/audit logs. App users need permission to invoke the configured serving
-endpoint.
+The viewer's Connect Databricks OAuth token is injected in memory as
+`${DATABRICKS_TOKEN}` for q2dash validation/preview and used by the SDK catalog
+adapter. No service-account or static-token fallback exists.
 
-## 4. Packages and deployment
+**Preview note:** the interactive preview exports the dashboard to q2dash's
+standalone browser runtime, which executes SQL in SQLite with up to 1000 rows
+per referenced/pinned table and only those tables. SQLite-specific SQL works
+best; dialect-specific functions from Databricks or other databases may not
+render in the preview even though live validation and the published Shiny app
+use the real database. Missing a referenced table asks the assistant to load
+its table context.
 
-`requirements.txt` installs `shiny`, the `q2dash` wheel, `posit-sdk`,
-`databricks-sdk` and `rsconnect-python`. The `q2dash` wheel must be built for
-Connect's Linux x86_64 Python environment (the upstream q2dash repository
-provides the maturin packaging and wheel CI workflow) and must include the
-standalone exporter (`q2dash.export_dashboard` with credentials/tables/max_rows)
-used by the interactive preview.
+## 4. Dashboard data sources (`Q2DASH_DATA_SOURCES`)
 
-Deploy the app folder with a deployment tool that respects `manifest.json`
-(`posit connect deploy manifest ...` or `rsconnect::deployApp(...,
-manifestPath=...)`). The manifest requests the two viewer integrations
-automatically. If your Connect version requires integration requests to match
-by name, add regex `name`/`guid` entries to `manifest.json`.
+`Q2DASH_DATA_SOURCES` is a required JSON object mapping source names to
+`{ "reader": "<ggsql URI>", "auth": "env" | "connect_databricks_viewer",
+"sqlalchemy_url": "<optional SQLAlchemy URL>" }`.
 
-Publishing requires the visitor to have Connect Publisher role and the app to
-be associated with the Connect API integration. Viewers can chat and preview,
-but get a clear permission error when publishing.
+- `reader` is required and is written into new dashboards' QMD `sources`
+  block. Use `${VAR}` placeholders for secrets or paths; they are expanded from
+  the process environment only when needed and passed in memory to the q2dash
+  bridge and SQLAlchemy. Secrets are never written to QMDs, app records, chat
+  or logs.
+- `auth: "env"` uses environment credentials and SQLAlchemy Inspector for
+  metadata (for example `sqlite:////absolute/path/db.sqlite`,
+  `postgresql://...`, `mysql+pymysql://...`). Install the SQLAlchemy driver for
+  your database. `sqlalchemy_url` is optional when the SQLAlchemy URL differs
+  from the ggsql `reader` URI.
+- `auth: "connect_databricks_viewer"` requires `Q2DASH_AUTH=connect`; it uses
+  the viewer-scoped Databricks token and the existing SDK catalog adapter.
+- Every dashboard stores its selected source name (`data_source` column). The
+  creation form shows a source selector only when more than one source is
+  configured; with one source the selector is hidden. Changing a source later
+  is outside the UI in this version. A missing source at use time is an
+  explicit error, never a fallback.
+
+Catalog tools keep the same contract: SQLite reports catalog/schema `main` and
+`describe_table` accepts `main.<table>` or `main.main.<table>` (SQL should
+reference tables as bare names or `main.<table>`); other databases use the
+real SQLAlchemy Inspector names. SQLite is first-class and tested; PostgreSQL
+and MySQL are supported through SQLAlchemy drivers (tested where possible);
+other SQLAlchemy dialects are best-effort.
+
+## 5. LLM providers
+
+**`Q2DASH_LLM_PROVIDER=openai_compatible`** requires
+`Q2DASH_LLM_BASE_URL`, `Q2DASH_LLM_MODEL`, `Q2DASH_LLM_API_KEY` and optional
+`Q2DASH_LLM_HEADERS_JSON` (JSON object of header names to strings). The request
+goes to `<base>/chat/completions` (or `base` if it already ends with
+`/chat/completions`) with bearer auth, `model`, `max_tokens`, and tools when
+present. It works with OpenRouter, OpenAI, Ollama, vLLM, etc. No Connect OAuth
+integration is needed for the LLM; on Connect the API key comes from the app
+environment. No Databricks AI Gateway tag is sent by this provider.
+
+**`Q2DASH_LLM_PROVIDER=databricks`** requires `Q2DASH_AUTH=connect`,
+`DATABRICKS_HOST` and `DATABRICKS_LLM_ENDPOINT`, and sends the viewer token.
+Requests include
+`Databricks-Ai-Gateway-Request-Tags: {"app": "<Q2DASH_APP_NAME>", "user": "<username>"}`.
+The app keeps no local usage/cost ledger; use Databricks AI Gateway logs.
+
+## 6. Auth modes and identity
+
+- `Q2DASH_AUTH=connect`: uses the Connect user headers (`Q2DASH_USER_HEADER`,
+  default `X-Forwarded-User`, with `REMOTE_USER` fallback) and Connect session
+  tokens for Databricks OAuth / publishing.
+- `Q2DASH_AUTH=header`: trusts `Q2DASH_USER_HEADER` (required, no default);
+  run only behind an authenticating proxy that sets it.
+- `Q2DASH_AUTH=local`: single-user local mode using `Q2DASH_USER` (optional,
+  default `local`); no login.
+
+## 7. Save, Publish and Export bundle
+
+- **Save** writes an immutable QMD version to App Files and updates
+  `current_version`.
+- **Publish** exists only when `Q2DASH_PUBLISHER=connect`. It saves first,
+  builds a Shiny bundle importing the installed `q2dash` wheel, deploys via the
+  viewer's Connect API Visitor API Key integration and mirrors owner/editors to
+  Connect roles.
+- With `Q2DASH_PUBLISHER=none`, Publish is hidden and **Export bundle** saves
+  first and writes a Shiny bundle to
+  `Q2DASH_EXPORT_DIR/<slug>-<version>/`. The button is disabled with an
+  explanation when `Q2DASH_EXPORT_DIR` is unset. Exporting does not publish or
+  touch Connect; another process can deploy the bundle. Bundle requirements
+  default to `shiny\nq2dash==0.1.4\n` and can be overridden with
+  `Q2DASH_EXPORT_REQUIREMENTS`.
+
+## 8. Packages, manifests and deployment tools
+
+- Local install: `pip install -r requirements-local.txt` (core only:
+  `shiny`, `q2dash==0.1.4`, `sqlalchemy`, `sqlglot`).
+- Connect install: `pip install -r requirements.txt` (adds `posit-sdk`,
+  `databricks-sdk`, `rsconnect-python`).
+- `pyproject.toml` exposes extras `databricks`, `connect` and `all`.
+- `manifest.databricks.json` and `manifest.no-databricks.json` are templates;
+  copy the applicable one to `manifest.json` before deploying. The repository
+  intentionally has no default `manifest.json`. If Connect matches integration
+  requests by name/guid, add `name`/`guid` entries to your copied `manifest.json`.
+
+## 9. Legacy variables removed
+
+`Q2DASH_LOCAL_ROOT`, `Q2DASH_DEV_DATABRICKS_TOKEN`,
+`Q2DASH_DEV_CONNECT_API_KEY`, `Q2DASH_DEV_USER` and
+`Q2DASH_DATABRICKS_SOURCE_URI` are no longer read. They are replaced by the
+explicit axes, `Q2DASH_APP_DB_URL` + `Q2DASH_APP_FILES_DIR` and
+`Q2DASH_DATA_SOURCES`.

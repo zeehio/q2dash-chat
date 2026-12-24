@@ -1,55 +1,140 @@
 # q2dash-chat
 
-A Posit Connect Shiny-for-Python app for building and publishing
-[q2dash](https://github.com/zeehio/q2dash) dashboards through a chat interface.
-Databricks is the data source, LLM gateway, and durable workspace store.
+A Shiny-for-Python chat app for authoring [q2dash](https://github.com/zeehio/q2dash)
+dashboards. It is built from independent axes: you can run it locally or on
+Posit Connect, store app state in a SQL database + folder or in Databricks, use
+Databricks or any OpenAI-compatible LLM, and point each dashboard at a
+different SQL data source.
+
+## How it fits together
+
+| Axis | Options | Purpose |
+| --- | --- | --- |
+| Auth mode | `connect`, `header`, `local` | Who the current user is |
+| Publisher | `connect`, `none` | Publish to Posit Connect, or only create/edit/export bundles |
+| App backend | `sql`, `databricks` | Where app-owned state lives |
+| LLM provider | `openai_compatible`, `databricks` | Where chat completions and tool calls go |
+| Dashboard data sources | `Q2DASH_DATA_SOURCES` | Named SQL sources each dashboard can query |
+
+The **app database/files** are always separate from each **dashboard data
+source**. Publishing requires Posit Connect; without it the app hides Publish
+and can export a Shiny bundle to a folder for another process to publish.
 
 ## Features
 
-- Chat per dashboard with tool-call progress; dashboards are listed per owner
-  and editors (`owner`/`editors` in Unity Catalog), and only visible to those
-  users.
-- On-demand Unity Catalog metadata: a cached catalog/schema directory, compact
-  schemas pinned per dashboard, and detailed table/column descriptions fetched
-  only for tables requested by the user or assistant.
-- The bundled q2dash authoring Skill is loaded into the LLM system prompt, and
-  the same q2dash tool core (inspect, validate, render, QMD studio operations,
-  Shiny bundle generation) is exposed to the model as tools.
-- Databricks Model Serving LLM calls carry
-  `Databricks-Ai-Gateway-Request-Tags: {"app": "<Q2DASH_APP_NAME>", "user": "<viewer>"}`
-  for gateway billing and audit. No local token/cost ledger is kept.
-- **Interactive preview** runs q2dash's standalone browser runtime inside the
-  preview iframe: only tables referenced by the dashboard (pinned or fully
-  qualified in SQL) are embedded, capped at 1000 rows per table, so filters,
-  parameters, tabs and chart-click cross-filtering work in the preview without
-  shipping full warehouse tables to the browser.
-- Explicit **Save** writes an immutable QMD version under the dashboard's
-  Databricks volume folder and updates `current_version`; **Publish** saves
-  first, builds a Connect-ready Shiny bundle that imports the `q2dash` wheel,
-  publishes as the viewer via the Connect API Visitor API Key integration, and
-  mirrors app owner/editors to Connect content roles.
-- Chat turns are batch-inserted into a Delta `chat_messages` table; the
-  working draft (`working_qmd`) and `pinned_tables` live on the dashboards row.
-  Conversation traces store compact tool summaries only; credentials are never
-  written.
+- Chat per dashboard with tool-call traces; dashboards are owned by the
+  current user and can name editors.
+- Named dashboard data sources with explicit credentials: `env` (environment
+  placeholders such as `${DB_PASSWORD}`) or `connect_databricks_viewer`
+  (Databricks OAuth through Connect's Databricks Viewer integration).
+- SQLAlchemy Inspector + sqlglot catalog tools for generic SQL databases
+  (`list_catalogs`, `list_schemas`, `list_tables`, `describe_table`,
+  `load_table_context`, `unpin_table`); SQLite is first-class and normalized
+  to a `main` catalog/schema. Databricks keeps its SDK catalog adapter.
+- The bundled q2dash authoring Skill is loaded into the system prompt, with
+  q2dash inspection/validation/studio tools.
+- Interactive preview: the preview iframe runs q2dash's standalone browser
+  runtime with only the referenced/pinned tables (capped at 1000 rows per
+  table) and viewer credentials, so filters, tabs and chart clicks work.
+- Explicit **Save** creates an immutable QMD version in App Files; **Publish**
+  (Connect only) deploys a Shiny bundle as the viewer; **Export bundle** writes
+  a Shiny bundle to `Q2DASH_EXPORT_DIR` without publishing.
+- Databricks LLM calls carry
+  `Databricks-Ai-Gateway-Request-Tags: {"app": "<Q2DASH_APP_NAME>", "user": "<viewer>"}`;
+  OpenAI-compatible calls (OpenRouter/OpenAI/Ollama/vLLM) never send that tag.
+  No local token/cost ledger is kept.
+- Credentials stay in environment variables/Connect integrations; they are
+  never persisted in QMDs, app records, chat history or logs.
+
+## Quick start: local SQLite + folder + OpenRouter (no Connect, no Databricks)
+
+Use the complete example in
+[`examples/local-sqlite-openrouter/`](examples/local-sqlite-openrouter/):
+
+```sh
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-local.txt
+
+# Edit paths / OpenRouter key, then load the environment:
+source examples/local-sqlite-openrouter/env.example
+
+shiny run app.py --host 127.0.0.1 --port 8000
+# open http://127.0.0.1:8000
+```
+
+The minimum local configuration is:
+
+```sh
+export Q2DASH_AUTH=local
+export Q2DASH_PUBLISHER=none
+export Q2DASH_APP_BACKEND=sql
+export Q2DASH_APP_DB_URL="sqlite:////absolute/path/app.sqlite"
+export Q2DASH_APP_FILES_DIR="/absolute/path/files"
+export Q2DASH_LLM_PROVIDER=openai_compatible
+export Q2DASH_LLM_BASE_URL="https://openrouter.ai/api/v1"
+export Q2DASH_LLM_MODEL="openrouter/auto"   # or any tool-capable model on your endpoint
+export Q2DASH_LLM_API_KEY="<your OpenRouter key>"
+export Q2DASH_EXAMPLE_DB="/absolute/path/source.sqlite"
+export Q2DASH_DATA_SOURCES='{"local":{"reader":"sqlite:///${Q2DASH_EXAMPLE_DB}","auth":"env"}}'
+export Q2DASH_EXPORT_DIR="/absolute/path/exports"
+# optional: export Q2DASH_USER=local
+```
+
+See [docs/setup.md](docs/setup.md) for every variable, Connect deployments and
+Databricks configuration.
+
+## Screenshots
+
+Local mode with SQLite app database, local files and an interactive q2dash preview:
+
+![q2dash-chat local mode with chat and interactive preview](docs/images/app-local-preview.png)
+
+Exported standalone dashboard (offline interactive HTML produced by q2dash):
+
+![Palmer Penguins exported dashboard](docs/images/penguins-dashboard.png)
+
+## Posit Connect deployments
+
+The repository has **no default `manifest.json`**. Choose and copy the template
+that matches your deployment before deploying:
+
+```sh
+# Connect without Databricks (SQLite/Postgres app DB + folder + any LLM)
+cp manifest.no-databricks.json manifest.json
+
+# Connect + Databricks (viewer OAuth for Databricks backend, LLM and sources)
+cp manifest.databricks.json manifest.json
+```
+
+Deploy with `posit connect deploy manifest` / `rsconnect-python` or the
+Connect UI. `manifest.no-databricks.json` requests only the Connect API Visitor
+API Key integration needed by Publish; `manifest.databricks.json` also requests
+the Databricks Viewer integration. See [docs/setup.md](docs/setup.md) for
+Connect admin, persistence and role notes.
 
 ## Repository layout
 
-- `q2dash_chat/` — Shiny app, storage/publisher/catalog/LLM/auth adapters,
-  tool runtime and chat loop.
-- `app.py` — Connect entrypoint (`App(ui, server)`).
-- `manifest.json` — Shiny for Python manifest requesting the Connect API
-  Visitor API Key integration and a Databricks Viewer integration.
-- `requirements.txt` — Python dependencies installed by Connect.
-- `q2dash_chat/setup_sql.py` — generates workspace DDL for the explicitly configured catalog/schema/volume (`python -m q2dash_chat.setup_sql`); no names are assumed.
-- `docs/` — architecture, setup and local development.
+- `q2dash_chat/` — Shiny app, SQL/Databricks stores, source registry/catalog,
+  LLM providers, publisher/exporter, tool runtime and chat loop.
+- `app.py` — entrypoint (`shiny run app.py` or Connect).
+- `requirements.txt` / `requirements-local.txt` — full Connect dependencies
+  versus minimal local dependencies (pinned `q2dash==0.1.4`).
+- `manifest.databricks.json` / `manifest.no-databricks.json` — Connect
+  manifest templates; copy one to `manifest.json` at deploy time.
+- `docs/setup.md` — configuration, deployment and manifests.
+- `docs/architecture.md` — request flow, persistence and extension points.
+- `docs/adr/` and [`GLOSSARY.md`](GLOSSARY.md) — design decisions and domain
+  vocabulary.
+- `examples/local-sqlite-openrouter/` — runnable local example with sample
+  SQLite data and environment template.
+- `docs/images/` — screenshots of the app and preview.
 - `tests/` — unit tests with in-memory/fake adapters (no network).
 
-## Quick start (local tests)
+## Testing
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-See [docs/setup.md](docs/setup.md) for Connect admin/publisher setup and
-[docs/architecture.md](docs/architecture.md) for the design.
+The test suite uses fake LLM/catalog/publisher adapters and temporary SQLite
+databases; it does not need Databricks, Connect or network access.

@@ -128,7 +128,7 @@ def create_app(
             controls.append(export_note)
         controls.extend([
             ui.hr(),
-            ui.input_text("editor", None, placeholder="Connect username to add/remove"),
+            ui.input_text("editor", None, placeholder="Username to add/remove"),
             ui.layout_columns(
                 ui.input_action_button("add_editor", "Add editor"),
                 ui.input_action_button("remove_editor", "Remove editor"),
@@ -141,10 +141,18 @@ def create_app(
         ])
         return ui.sidebar(*controls, width=320)
 
+    if cfg is None:
+        top_subtitle = "configuration needed"
+    else:
+        backend_label = "Databricks UC" if cfg.app_backend == "databricks" else "SQL + files"
+        llm_label = "Databricks LLM" if cfg.llm_provider == "databricks" else "OpenAI-compatible LLM"
+        publish_label = "Connect publish" if cfg.publisher_mode == "connect" else "local export"
+        top_subtitle = f"{backend_label} · {llm_label} · {publish_label}"
+
     ui_page = ui.page_sidebar(
         sidebar(),
         ui.tags.head(ui.tags.style(APP_CSS)),
-        ui.div("q2dash chat", ui.tags.small("Databricks · Posit Connect"), class_="q2dash-top"),
+        ui.div("q2dash chat", ui.tags.small(top_subtitle), class_="q2dash-top"),
         ui.output_ui("error_banner"),
         ui.div(id="chat-box", class_="q2dash-chat", **{"aria-live": "polite"}),
         ui.output_ui("chat"),
