@@ -139,13 +139,13 @@ EDITOR_HTML = r"""
 
     <aside class="q2-chat-pane" aria-label="Chat">
       <div class="q2-chat-head"><strong>Chat</strong><span id="q2-chat-subtitle" class="q2-muted"></span></div>
-      <div id="q2-focus-chip" class="q2-focus-chip" hidden>
-        <span id="q2-focus-chip-text"></span>
-        <button id="q2-focus-clear" class="q2-chip-x" type="button" title="Clear focus">×</button>
-      </div>
       <div id="q2-chat-messages" class="q2-chat-messages" aria-live="polite"></div>
       <div id="q2-suggestions" class="q2-suggestions"></div>
       <div class="q2-composer">
+        <div id="q2-focus-chip" class="q2-focus-chip" hidden>
+          <span id="q2-focus-chip-text"></span>
+          <button id="q2-focus-clear" class="q2-chip-x" type="button" title="Clear focus">×</button>
+        </div>
         <textarea id="q2-chat-input" rows="3" placeholder="Ask q2dash to inspect tables or build/edit the dashboard…"></textarea>
         <div class="q2-composer-actions">
           <button id="q2-suggest" class="q2-btn" type="button" title="Ask for validated interaction suggestions">Suggest interactions</button>
