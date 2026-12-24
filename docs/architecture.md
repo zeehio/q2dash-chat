@@ -32,9 +32,12 @@ require `Q2DASH_AUTH=connect`.
    **App Backend**.
 4. A chat turn resolves the dashboard's named **Source** and in-memory
    credentials (`sources.source_credentials`):
-   - `auth=env`: `${VAR}` placeholders in the reader/SQLAlchemy URL are expanded
-     from the environment; catalog metadata comes from SQLAlchemy Inspector
-     (`sqlcatalog.SqlAlchemyCatalogClient`).
+   - `auth=env`: `${VAR}` placeholders in `ggsql_uri` (and any explicit
+     `sqlalchemy_uri` override) are expanded from the environment; catalog
+     metadata comes from SQLAlchemy Inspector
+     (`sqlcatalog.SqlAlchemyCatalogClient`). The SQLAlchemy URL is derived
+     from `ggsql_uri` for SQLite/PostgreSQL/MySQL, so one URI is the canonical
+     source of truth; an override is only needed for other schemes or drivers.
    - `auth=connect_databricks_viewer`: the viewer's Connect Databricks OAuth
      token is injected as `DATABRICKS_TOKEN`; catalog metadata comes from the
      existing `SdkCatalogClient`.
@@ -47,7 +50,7 @@ require `Q2DASH_AUTH=connect`.
      `load_table_context`, `describe_table`, `unpin_table`, `profile_table`
      (bounded aggregate profiling of columns: distinct/null counts, values,
      label lengths and numeric summaries; cached on the service);
-   - q2dash (installed `q2dash==0.1.4` wheel): inspect,
+   - q2dash (installed `q2dash==0.2.0` wheel): inspect,
      `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed
    descriptions/comments are fetched only when requested.
@@ -89,12 +92,14 @@ The app database/files are independent of every dashboard's data source.
 
 ## Dashboard data sources
 
-`Q2DASH_DATA_SOURCES` is a JSON map with no default. Each entry has `reader`
-(ggsql URI written into the QMD), `auth` (`env` or
-`connect_databricks_viewer`) and optional `sqlalchemy_url`. Each dashboard
+`Q2DASH_DATA_SOURCES` is a JSON map with no default. Each entry has
+`ggsql_uri` (canonical ggsql URI written into the QMD), `auth` (`env` or
+`connect_databricks_viewer`) and optional `sqlalchemy_uri` (override only;
+SQLite/PostgreSQL/MySQL URLs are derived from `ggsql_uri`). Each dashboard
 stores its source name in `data_source`; the creation UI shows a selector only
 when more than one source exists, and a missing source is an explicit error.
-See [ADR 0003](adr/0003-named-dashboard-sources.md).
+See [ADR 0003](adr/0003-named-dashboard-sources.md) and
+[ADR 0007](adr/0007-canonical-source-uri.md).
 
 SQLite catalog metadata is normalized to catalog/schema `main`; `describe_table`
 accepts `main.<table>` or `main.main.<table>`. Other SQL databases expose real
@@ -121,7 +126,7 @@ rendering engine.
 - `Q2DASH_PUBLISHER=none`: Publish is hidden; `ChatService.export_bundle` saves
   and writes a Shiny bundle to `Q2DASH_EXPORT_DIR/<slug>-<version>/` using
   `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
-  `shiny\nq2dash==0.1.4\n`). Exporting is not publishing. See
+  `shiny\nq2dash==0.2.0\n`). Exporting is not publishing. See
   [ADR 0006](adr/0006-local-bundle-export.md).
 - Preview has two modes selected by the **Preview data** switch (initial value
   from `Q2DASH_PREVIEW_MODE=auto|live|standalone`):

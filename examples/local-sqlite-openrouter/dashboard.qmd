@@ -3,7 +3,7 @@ title: "Local Sales Explorer"
 subtitle: "A sample q2dash dashboard for q2dash-chat's local SQLite + OpenRouter setup"
 sources:
   local:
-    reader: "sqlite:///${Q2DASH_EXAMPLE_DB}"
+    ggsql_uri: "sqlite:///${Q2DASH_EXAMPLE_DB}"
 dimensions:
   region: { from: "region" }
   category: { from: "category" }

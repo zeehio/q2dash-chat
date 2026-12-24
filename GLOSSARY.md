@@ -43,7 +43,7 @@ The SQL database queried by a **Dashboard**'s models; it is independent of the *
 _Avoid_: App database, connection
 
 **Source**:
-A named configuration for a **Dashboard Data Source**, with a reader URI and an authentication mode.
+A named configuration for a **Dashboard Data Source**, with a canonical `ggsql_uri`, an authentication mode, and (only when needed) an explicit `sqlalchemy_uri` override.
 _Avoid_: Datasource, endpoint
 
 **Connect Databricks Viewer Source**:

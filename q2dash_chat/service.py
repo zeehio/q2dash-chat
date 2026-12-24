@@ -57,7 +57,7 @@ def referenced_tables(source: str, pinned: list[str] | None = None) -> list[str]
     for line in (source or "").splitlines():
         # Connection URIs carry hosts like dbc.example.com; never treat those
         # (or other non-SQL metadata lines) as table references.
-        if "://" in line or re.match(r"\s*reader\s*:", line):
+        if "://" in line or re.match(r"\s*ggsql_uri\s*:", line):
             continue
         for match in QUALIFIED_TABLE_RE.finditer(line):
             add(".".join(match.group(i).strip('`"') for i in (1, 2, 3)))
@@ -66,11 +66,11 @@ def referenced_tables(source: str, pinned: list[str] | None = None) -> list[str]
 
 def starter_qmd(title: str, source_uri: str) -> str:
     title_literal = json.dumps(title)
-    reader_literal = json.dumps(source_uri)
+    uri_literal = json.dumps(source_uri)
     return f"""---
 title: {title_literal}
 sources:
-  local: {{ reader: {reader_literal} }}
+  local: {{ ggsql_uri: {uri_literal} }}
 ---
 
 ::: {{.tabs}}
@@ -317,7 +317,7 @@ class ChatService:
     def create_dashboard(self, user: str, name: str, data_source: str) -> Dashboard:
         self.ensure_ready()
         source = self.config.source(data_source)
-        qmd = starter_qmd(name, source.reader)
+        qmd = starter_qmd(name, source.ggsql_uri)
         dashboard = self.store.create_dashboard(user, name, qmd, data_source)
         info = self.bridge.inspect(qmd, self.work_base())
         if info.get("parse_ok"):

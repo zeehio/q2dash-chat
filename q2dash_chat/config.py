@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.1.4\n"
+DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.2.0\n"
 
 
 class ConfigError(ValueError):
@@ -31,15 +31,15 @@ def _choice(name: str, value: str | None, choices: tuple[str, ...]) -> str:
 @dataclass(frozen=True)
 class DataSourceConfig:
     name: str
-    reader: str
+    ggsql_uri: str  # canonical connection URI handed to q2dash/ggsql
     auth: str  # "env" | "connect_databricks_viewer"
-    sqlalchemy_url: str | None = None
+    sqlalchemy_uri: str | None = None  # optional override for catalog/profiling SQLAlchemy access
 
     @property
     def credentials_need_env(self) -> bool:
         if self.auth == "connect_databricks_viewer":
             return False
-        text = f"{self.reader}\n{self.sqlalchemy_url or ''}"
+        text = f"{self.ggsql_uri}\n{self.sqlalchemy_uri or ''}"
         return bool(_PLACEHOLDER.search(text))
 
     @property
@@ -123,8 +123,12 @@ class Config:
 
 
 def _parse_data_sources(raw: str | None) -> dict[str, DataSourceConfig]:
+    from .sources import derive_sqlalchemy_uri
+
     if not raw:
-        raise ConfigError("Q2DASH_DATA_SOURCES is required (JSON map of name -> {reader, auth[, sqlalchemy_url]})")
+        raise ConfigError(
+            "Q2DASH_DATA_SOURCES is required (JSON map of name -> {ggsql_uri, auth[, sqlalchemy_uri]})"
+        )
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -132,21 +136,42 @@ def _parse_data_sources(raw: str | None) -> dict[str, DataSourceConfig]:
     if not isinstance(data, dict) or not data:
         raise ConfigError("Q2DASH_DATA_SOURCES must be a non-empty JSON object")
     sources: dict[str, DataSourceConfig] = {}
+    allowed = {"ggsql_uri", "auth", "sqlalchemy_uri"}
     for name, entry in data.items():
         if not isinstance(name, str) or not name.strip():
             raise ConfigError("Q2DASH_DATA_SOURCES names must be non-empty strings")
         if not isinstance(entry, dict):
-            raise ConfigError(f"data source {name!r} must be an object with reader and auth")
-        reader = str(entry.get("reader") or "").strip()
+            raise ConfigError(f"data source {name!r} must be an object with ggsql_uri and auth")
+        unknown = sorted(set(entry) - allowed)
+        if unknown:
+            hints = {"reader": "use 'ggsql_uri'", "sqlalchemy_url": "use 'sqlalchemy_uri'"}
+            details = "; ".join(f"{key!r} ({hints[key]})" if key in hints else repr(key) for key in unknown)
+            raise ConfigError(
+                f"data source {name!r} has unknown keys: {details} (allowed: ggsql_uri, auth, sqlalchemy_uri)"
+            )
+        ggsql_uri = str(entry.get("ggsql_uri") or "").strip()
         auth = str(entry.get("auth") or "").strip()
-        if not reader:
-            raise ConfigError(f"data source {name!r} requires a non-empty reader URI")
+        if not ggsql_uri:
+            raise ConfigError(f"data source {name!r} requires a non-empty ggsql_uri")
         if auth not in ("env", "connect_databricks_viewer"):
             raise ConfigError(
                 f"data source {name!r} auth must be 'env' or 'connect_databricks_viewer' (got {auth!r})"
             )
-        sqlalchemy_url = str(entry.get("sqlalchemy_url") or "").strip() or None
-        sources[name] = DataSourceConfig(name=name, reader=reader, auth=auth, sqlalchemy_url=sqlalchemy_url)
+        sqlalchemy_uri = str(entry.get("sqlalchemy_uri") or "").strip() or None
+        if auth == "connect_databricks_viewer":
+            if sqlalchemy_uri:
+                raise ConfigError(
+                    f"data source {name!r} uses auth=connect_databricks_viewer and must not set sqlalchemy_uri"
+                )
+        elif sqlalchemy_uri is None and derive_sqlalchemy_uri(ggsql_uri) is None:
+            scheme = ggsql_uri.split("://", 1)[0] if "://" in ggsql_uri else "(missing scheme)"
+            raise ConfigError(
+                f"data source {name!r} ggsql_uri scheme {scheme!r} needs an explicit sqlalchemy_uri "
+                "(automatic derivation supports sqlite, postgres and mysql)"
+            )
+        sources[name] = DataSourceConfig(
+            name=name, ggsql_uri=ggsql_uri, auth=auth, sqlalchemy_uri=sqlalchemy_uri
+        )
     return sources
 
 

@@ -1,4 +1,4 @@
 shiny>=1.0
-q2dash==0.1.4
+q2dash==0.2.0
 sqlalchemy>=2.0
 sqlglot>=25

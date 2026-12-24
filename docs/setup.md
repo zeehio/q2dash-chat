@@ -49,7 +49,7 @@ Required variables for this configuration:
 - `Q2DASH_DATA_SOURCES` — named dashboard data sources (see section 4).
 - Optional: `Q2DASH_USER` (default `local` when `Q2DASH_AUTH=local`),
   `Q2DASH_EXPORT_DIR` (enables “Export bundle”), `Q2DASH_EXPORT_REQUIREMENTS`
-  (default `shiny\nq2dash==0.1.4\n`), `Q2DASH_PREVIEW_MODE`
+  (default `shiny\nq2dash==0.2.0\n`), `Q2DASH_PREVIEW_MODE`
   (`auto|live|standalone`, default `auto`), `Q2DASH_LLM_MAX_TOKENS`,
   `Q2DASH_MAX_TOOL_ROUNDS`, `Q2DASH_HISTORY_LIMIT`, `Q2DASH_APP_NAME`.
 
@@ -72,7 +72,7 @@ dashboard data and LLM calls use non-Databricks services.
    `Q2DASH_USER_HEADER` (default `X-Forwarded-User`), `CONNECT_SERVER`,
    `Q2DASH_APP_NAME`.
 4. Install `requirements.txt` (includes `posit-sdk`, `rsconnect-python`,
-   `databricks-sdk`, `sqlalchemy`, `sqlglot` and pinned `q2dash==0.1.4`) and
+   `databricks-sdk`, `sqlalchemy`, `sqlglot` and pinned `q2dash==0.2.0`) and
    deploy with a tool that respects `manifest.json`.
 
 **Persistence warning:** Posit Connect content filesystems can be reset on
@@ -126,7 +126,7 @@ The app also runs `CREATE TABLE IF NOT EXISTS` and requires the volume root
 ```json
 {
   "warehouse": {
-    "reader": "databricks://token:${DATABRICKS_TOKEN}@host/sql/1.0/warehouses/<id>?catalog=main&schema=retail",
+    "ggsql_uri": "databricks://token:${DATABRICKS_TOKEN}@host/sql/1.0/warehouses/<id>?catalog=main&schema=retail",
     "auth": "connect_databricks_viewer"
   }
 }
@@ -157,21 +157,52 @@ errors; pin/describe tables first when needed.
 ## 4. Dashboard data sources (`Q2DASH_DATA_SOURCES`)
 
 `Q2DASH_DATA_SOURCES` is a required JSON object mapping source names to
-`{ "reader": "<ggsql URI>", "auth": "env" | "connect_databricks_viewer",
-"sqlalchemy_url": "<optional SQLAlchemy URL>" }`.
+`{ "ggsql_uri": "<ggsql URI>", "auth": "env" | "connect_databricks_viewer",
+"sqlalchemy_uri": "<optional SQLAlchemy URL override>" }`. Entries with
+unknown keys (including the old `reader` or `sqlalchemy_url` names) are rejected
+at startup.
 
-- `reader` is required and is written into new dashboards' QMD `sources`
-  block. Use `${VAR}` placeholders for secrets or paths; they are expanded from
-  the process environment only when needed and passed in memory to the q2dash
-  bridge and SQLAlchemy. Secrets are never written to QMDs, app records, chat
-  or logs.
+- `ggsql_uri` is required and is the single canonical connection URI for the
+  source; it is written into new dashboards' QMD `sources` block and used by
+  q2dash/ggsql for validation and preview. Use `${VAR}` placeholders for
+  secrets or paths; they are expanded from the process environment only when
+  needed and passed in memory to the q2dash bridge and SQLAlchemy. Secrets are
+  never written to QMDs, app records, chat or logs.
 - `auth: "env"` uses environment credentials and SQLAlchemy Inspector for
-  metadata (for example `sqlite:////absolute/path/db.sqlite`,
-  `postgresql://...`, `mysql+pymysql://...`). Install the SQLAlchemy driver for
-  your database. `sqlalchemy_url` is optional when the SQLAlchemy URL differs
-  from the ggsql `reader` URI.
+  metadata. For SQLite, PostgreSQL and MySQL/MariaDB, the SQLAlchemy URL is
+  derived automatically from `ggsql_uri` (no second URI, no repeated
+  credentials): ggsql-only query parameters (`cache`, `cache_ttl`,
+  `cache_max_bytes`, `cache_disabled`, `reader`, `dialect`, `stmt.*`) are
+  stripped, `postgres://` becomes `postgresql://`, and the SQLite path is
+  mapped with SQLAlchemy's absolute/relative rules. Examples:
+
+```sh
+export Q2DASH_DATA_SOURCES='{"local":{"ggsql_uri":"sqlite:///${Q2DASH_EXAMPLE_DB}","auth":"env"}}'
+export Q2DASH_DATA_SOURCES='{"warehouse":{"ggsql_uri":"postgres://analyst:${PGPASSWORD}@db.example.com:5432/retail?sslmode=require","auth":"env"}}'
+export Q2DASH_DATA_SOURCES='{"warehouse":{"ggsql_uri":"mysql://analyst:${MYSQL_PASSWORD}@db.example.com:3306/retail","auth":"env"}}'
+```
+
+  Install the SQLAlchemy driver for your database. For other schemes (for
+  example Snowflake, DuckDB, BigQuery or `odbc://` / cache-prefixed
+  `duckdb+postgres://` URIs), or when you need a specific DBAPI driver such as
+  `postgresql+psycopg://` or `mysql+pymysql://`, set `sqlalchemy_uri` as an
+  explicit override. The configuration fails at startup if no URL can be
+  derived and no override is given. Reuse the same `${VAR}` placeholders in the
+  override; never copy literal secrets into it.
+
+```json
+{
+  "warehouse": {
+    "ggsql_uri": "snowflake://analyst:${SNOWFLAKE_PASSWORD}@account/retail",
+    "auth": "env",
+    "sqlalchemy_uri": "snowflake://analyst:${SNOWFLAKE_PASSWORD}@account/retail"
+  }
+}
+```
+
 - `auth: "connect_databricks_viewer"` requires `Q2DASH_AUTH=connect`; it uses
-  the viewer-scoped Databricks token and the existing SDK catalog adapter.
+  the viewer-scoped Databricks token and the existing SDK catalog adapter, so
+  it must not set `sqlalchemy_uri`.
 - Every dashboard stores its selected source name (`data_source` column). The
   creation form shows a source selector only when more than one source is
   configured; with one source the selector is hidden. Changing a source later
@@ -235,13 +266,13 @@ The app keeps no local usage/cost ledger; use Databricks AI Gateway logs.
   `Q2DASH_EXPORT_DIR/<slug>-<version>/`. The button is disabled with an
   explanation when `Q2DASH_EXPORT_DIR` is unset. Exporting does not publish or
   touch Connect; another process can deploy the bundle. Bundle requirements
-  default to `shiny\nq2dash==0.1.4\n` and can be overridden with
+  default to `shiny\nq2dash==0.2.0\n` and can be overridden with
   `Q2DASH_EXPORT_REQUIREMENTS`.
 
 ## 8. Packages, manifests and deployment tools
 
 - Local install: `pip install -r requirements-local.txt` (core only:
-  `shiny`, `q2dash==0.1.4`, `sqlalchemy`, `sqlglot`).
+  `shiny`, `q2dash==0.2.0`, `sqlalchemy`, `sqlglot`).
 - Connect install: `pip install -r requirements.txt` (adds `posit-sdk`,
   `databricks-sdk`, `rsconnect-python`).
 - `pyproject.toml` exposes extras `databricks`, `connect` and `all`.

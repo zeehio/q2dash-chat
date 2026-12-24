@@ -15,7 +15,7 @@ class AppSmokeTests(unittest.TestCase):
             "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1",
             "Q2DASH_LLM_MODEL": "openai/test",
             "Q2DASH_LLM_API_KEY": "test-key",
-            "Q2DASH_DATA_SOURCES": '{"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}',
+            "Q2DASH_DATA_SOURCES": '{"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}',
         })
         app = create_app(config=config, service_factory=lambda cfg, headers: None)
         self.assertIsNotNone(app.ui)

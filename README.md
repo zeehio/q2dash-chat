@@ -82,7 +82,7 @@ export Q2DASH_LLM_BASE_URL="https://openrouter.ai/api/v1"
 export Q2DASH_LLM_MODEL="openrouter/auto"   # or any tool-capable model on your endpoint
 export Q2DASH_LLM_API_KEY="<your OpenRouter key>"
 export Q2DASH_EXAMPLE_DB="/absolute/path/source.sqlite"
-export Q2DASH_DATA_SOURCES='{"local":{"reader":"sqlite:///${Q2DASH_EXAMPLE_DB}","auth":"env"}}'
+export Q2DASH_DATA_SOURCES='{"local":{"ggsql_uri":"sqlite:///${Q2DASH_EXAMPLE_DB}","auth":"env"}}'
 export Q2DASH_EXPORT_DIR="/absolute/path/exports"
 # optional: export Q2DASH_USER=local
 ```
@@ -125,7 +125,7 @@ Connect admin, persistence and role notes.
   LLM providers, publisher/exporter, tool runtime and chat loop.
 - `app.py` — entrypoint (`shiny run app.py` or Connect).
 - `requirements.txt` / `requirements-local.txt` — full Connect dependencies
-  versus minimal local dependencies (pinned `q2dash==0.1.4`).
+  versus minimal local dependencies (pinned `q2dash==0.2.0`).
 - `manifest.databricks.json` / `manifest.no-databricks.json` — Connect
   manifest templates; copy one to `manifest.json` at deploy time.
 - `docs/setup.md` — configuration, deployment and manifests.

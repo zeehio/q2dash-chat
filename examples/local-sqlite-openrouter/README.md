@@ -43,7 +43,7 @@ to write a Shiny bundle to `Q2DASH_EXPORT_DIR`.
 
 - `Q2DASH_LLM_API_KEY` is read from the environment and never written to app
   state, QMDs or logs.
-- The example's QMD uses `${Q2DASH_EXAMPLE_DB}` in its reader URI; q2dash-chat
+- The example's QMD uses `${Q2DASH_EXAMPLE_DB}` in its `ggsql_uri`; q2dash-chat
   expands it from the environment in memory when validating/previewing.
 - `source.sqlite` and `app.sqlite` are different databases. The app database is
   not used as a dashboard data source.

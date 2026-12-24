@@ -12,7 +12,7 @@ from q2dash_chat.config import ConfigError, load_config
 from q2dash_chat.identity import IdentityError, current_user, user_session_token
 from q2dash_chat.llm import DatabricksLlmGateway, LlmResponse, ScriptedLlmProvider, ToolCall, gateway_tags, make_llm_provider
 from q2dash_chat.models import ChatMessage, Dashboard
-from q2dash_chat.sources import expanded_sqlalchemy_url, source_credentials, source_dialect
+from q2dash_chat.sources import derive_sqlalchemy_uri, expanded_sqlalchemy_url, source_credentials, source_dialect
 from q2dash_chat.sqlcatalog import SqlAlchemyCatalogClient
 from q2dash_chat.publisher import ConnectPublisher, LocalBundlePublisher, PublisherError
 from q2dash_chat.service import ChatService, PREVIEW_MAX_ROWS, referenced_tables, starter_qmd, tool_schemas
@@ -99,7 +99,7 @@ def make_config(env=None):
         "Q2DASH_APP_NAME": "q2dash-chat",
         "Q2DASH_DATA_SOURCES": json.dumps({
             "warehouse": {
-                "reader": "databricks://token:${DATABRICKS_TOKEN}@dbc.example.com/sql/1.0/warehouses/abc",
+                "ggsql_uri": "databricks://token:${DATABRICKS_TOKEN}@dbc.example.com/sql/1.0/warehouses/abc",
                 "auth": "connect_databricks_viewer",
             }
         }),
@@ -148,14 +148,14 @@ class ConfigIdentityTests(unittest.TestCase):
             "Q2DASH_APP_DB_URL": "sqlite:////tmp/app.sqlite", "Q2DASH_APP_FILES_DIR": "/tmp/files",
             "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1", "Q2DASH_LLM_MODEL": "openai/test",
             "Q2DASH_LLM_API_KEY": "secret-key", "Q2DASH_LLM_HEADERS_JSON": '{"X-Title": "q2dash-chat"}',
-            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
             "Q2DASH_EXPORT_DIR": "/tmp/exports",
         })
         self.assertEqual(local.auth_mode, "local")
         self.assertEqual(local.local_user, "alice")
         self.assertEqual(local.llm_headers, {"X-Title": "q2dash-chat"})
         self.assertEqual(local.data_sources["local"].auth, "env")
-        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.1.4\n")
+        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.2.0\n")
         with self.assertRaises(ConfigError):
             make_config({"Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
                          "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_LLM_BASE_URL": "https://llm/v1",
@@ -173,7 +173,7 @@ class ConfigIdentityTests(unittest.TestCase):
             "Q2DASH_LLM_BASE_URL": "https://llm/v1", "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
             "Q2DASH_APP_BACKEND": "sql", "Q2DASH_APP_DB_URL": "sqlite:///app.db", "Q2DASH_APP_FILES_DIR": "/tmp/f",
             "Q2DASH_USER_HEADER": "X-Trusted-User",
-            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
         })
         self.assertEqual(resolve_user({"X-Trusted-User": "bob"}, header_cfg), "bob")
         with self.assertRaises(IdentityError):
@@ -182,7 +182,7 @@ class ConfigIdentityTests(unittest.TestCase):
             "Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_LLM_PROVIDER": "openai_compatible",
             "Q2DASH_LLM_BASE_URL": "https://llm/v1", "Q2DASH_LLM_MODEL": "m", "Q2DASH_LLM_API_KEY": "k",
             "Q2DASH_APP_BACKEND": "sql", "Q2DASH_APP_DB_URL": "sqlite:///app.db", "Q2DASH_APP_FILES_DIR": "/tmp/f",
-            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
         })
         self.assertEqual(resolve_user({}, local_cfg), "local")
 
@@ -387,7 +387,7 @@ class ServiceAgentTests(unittest.TestCase):
             "Q2DASH_EXPORT_DIR": f"{self.tmp}/exports",
             "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1", "Q2DASH_LLM_MODEL": "openai/test",
             "Q2DASH_LLM_API_KEY": "test-llm-key",
-            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
         })
         self.store = MemoryStore()
         self.bridge = TestBridge(skill="Q2DASH SKILL CONTENT")
@@ -689,10 +689,13 @@ class SqlAxisTests(unittest.TestCase):
 
     def test_source_credentials_and_dialects(self):
         from q2dash_chat.config import DataSourceConfig
-        source = DataSourceConfig("pg", "postgresql://user:${DB_PASSWORD}@host/db", "env")
+        source = DataSourceConfig("pg", "postgres://user:${DB_PASSWORD}@host/db?sslmode=require&cache=off&reader=native&stmt.timeout=5", "env")
         creds = source_credentials(source, environ={"DB_PASSWORD": "s3cret"})
         self.assertEqual(creds, {"DB_PASSWORD": "s3cret"})
-        self.assertEqual(expanded_sqlalchemy_url(source, environ={"DB_PASSWORD": "s3cret"}), "postgresql://user:s3cret@host/db")
+        self.assertEqual(
+            expanded_sqlalchemy_url(source, environ={"DB_PASSWORD": "s3cret"}),
+            "postgresql://user:s3cret@host/db?sslmode=require",
+        )
         with self.assertRaises(ConfigError):
             source_credentials(source, environ={})
         self.assertEqual(source_dialect(source), "postgres")
@@ -701,6 +704,47 @@ class SqlAxisTests(unittest.TestCase):
         self.assertEqual(source_credentials(viewer, viewer_token="tok"), {"DATABRICKS_TOKEN": "tok"})
         with self.assertRaises(AuthError):
             source_credentials(viewer)
+        with self.assertRaises(ConfigError):
+            expanded_sqlalchemy_url(viewer)
+
+    def test_sqlalchemy_uri_derivation_and_override(self):
+        from q2dash_chat.config import DataSourceConfig
+        self.assertEqual(derive_sqlalchemy_uri("sqlite:////tmp/a.sqlite"), "sqlite:////tmp/a.sqlite")
+        self.assertEqual(derive_sqlalchemy_uri("sqlite:///${Q2DASH_EXAMPLE_DB}"), "sqlite:////${Q2DASH_EXAMPLE_DB}")
+        self.assertEqual(derive_sqlalchemy_uri("sqlite://:memory:"), "sqlite:///:memory:")
+        self.assertEqual(derive_sqlalchemy_uri("sqlite://memory?cache=off"), "sqlite:///:memory:")
+        self.assertEqual(derive_sqlalchemy_uri("postgres://u:p@h:5432/db?sslmode=require&dialect=postgres"), "postgresql://u:p@h:5432/db?sslmode=require")
+        self.assertEqual(derive_sqlalchemy_uri("mysql://u:p@h/db?stmt.x=1&reader=adbc"), "mysql://u:p@h/db")
+        self.assertIsNone(derive_sqlalchemy_uri("duckdb+postgres://u@h/db"))
+        self.assertIsNone(derive_sqlalchemy_uri("snowflake://u@h/db"))
+        self.assertIsNone(derive_sqlalchemy_uri("snowflake://u@h/db?sqlalchemy_uri=x"))
+        # A single canonical ggsql_uri is enough for SQLite/Postgres/MySQL.
+        sqlite = DataSourceConfig("sq", "sqlite:///${DB_PATH}", "env")
+        self.assertEqual(expanded_sqlalchemy_url(sqlite, environ={"DB_PATH": "/tmp/a.sqlite"}), "sqlite:////tmp/a.sqlite")
+        self.assertEqual(source_dialect(sqlite), "sqlite")
+        # Other schemes need an explicit sqlalchemy_uri override, with the same placeholders.
+        overridden = DataSourceConfig(
+            "sf", "snowflake://user:${SF_PASSWORD}@account/db", "env",
+            sqlalchemy_uri="snowflake://user:${SF_PASSWORD}@account/db",
+        )
+        self.assertEqual(expanded_sqlalchemy_url(overridden, environ={"SF_PASSWORD": "pw"}), "snowflake://user:pw@account/db")
+        self.assertEqual(source_credentials(overridden, environ={"SF_PASSWORD": "pw"}), {"SF_PASSWORD": "pw"})
+        self.assertEqual(source_dialect(overridden), "snowflake")
+        # Stale/legacy keys and missing overrides fail explicitly at config load.
+        with self.assertRaises(ConfigError) as ctx:
+            make_config({"Q2DASH_DATA_SOURCES": json.dumps({"old": {"reader": "sqlite:////tmp/a.sqlite", "auth": "env"}})})
+        self.assertIn("ggsql_uri", str(ctx.exception))
+        with self.assertRaises(ConfigError) as ctx:
+            make_config({"Q2DASH_DATA_SOURCES": json.dumps({"sf": {"ggsql_uri": "snowflake://u@h/db", "auth": "env"}})})
+        self.assertIn("sqlalchemy_uri", str(ctx.exception))
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_DATA_SOURCES": json.dumps({"sq": {"ggsql_uri": "sqlite:////tmp/a.sqlite", "auth": "env", "sqlalchemy_url": "sqlite:////tmp/a.sqlite"}})})
+        with self.assertRaises(ConfigError):
+            make_config({"Q2DASH_DATA_SOURCES": json.dumps({"wh": {"ggsql_uri": "databricks://token:x@host/x", "auth": "connect_databricks_viewer", "sqlalchemy_uri": "databricks://token:x@host/x"}})})
+        explicit = make_config({"Q2DASH_DATA_SOURCES": json.dumps({"sf": {"ggsql_uri": "snowflake://u@h/db", "auth": "env", "sqlalchemy_uri": "snowflake://u@h/db"}})})
+        self.assertEqual(explicit.data_sources["sf"].sqlalchemy_uri, "snowflake://u@h/db")
+        self.assertIn("ggsql_uri:", starter_qmd("Test", "sqlite:////tmp/a.sqlite"))
+        self.assertNotIn("reader:", starter_qmd("Test", "sqlite:////tmp/a.sqlite"))
 
     def test_openai_compatible_llm_provider(self):
         config = make_config({
@@ -709,7 +753,7 @@ class SqlAxisTests(unittest.TestCase):
             "Q2DASH_APP_FILES_DIR": "/tmp/f", "Q2DASH_LLM_BASE_URL": "https://openrouter.ai/api/v1",
             "Q2DASH_LLM_MODEL": "openai/test", "Q2DASH_LLM_API_KEY": "sk-test",
             "Q2DASH_LLM_HEADERS_JSON": '{"X-Title": "q2dash-chat"}',
-            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"reader": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
+            "Q2DASH_DATA_SOURCES": json.dumps({"local": {"ggsql_uri": "sqlite:////tmp/source.sqlite", "auth": "env"}}),
         })
         captured = {}
         def transport(request):
