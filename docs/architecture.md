@@ -119,6 +119,16 @@ Shiny custom messages in `app.py`; the browser client lives in
   available tables. The payload is cached per dashboard/title/subtitle and
   rendered as the initial assistant card (suggestion buttons fill the chat
   composer).
+- **Make suggestions / new conversation**: the composer menu splits open
+  dashboard ideas from validated interaction cards. *Ideas for the dashboard*
+  runs a read-only chat turn (`suggest_ideas`): `ChatService.run_turn` receives
+  `instruction_prompt`/`read_only=True`, omits mutating tools from
+  `tool_schemas(read_only=True)` and rejects them in `ToolRuntime`, so only the
+  reply is added to the transcript with no QMD/undo change. *Interactions and
+  filters* runs the deterministic suggestion pass below. The chat header's
+  **New conversation** action clears messages, focus/intent and suggestion
+  cards via `clear_chat` while keeping the Working Draft, pinned tables and
+  undo history; the welcome payload then renders again.
 - **Focused chat**: selecting a component or input sets a visible Component
   Focus chip and adds its identity, source fragment and linked model, metric,
   input, dimension and selection definitions to the LLM context. The prompt is

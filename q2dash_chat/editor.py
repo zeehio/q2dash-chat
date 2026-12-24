@@ -24,6 +24,15 @@ FOCUS_FRAGMENT_LIMIT = 4000
 FOCUS_DEFINITIONS_LIMIT = 6000
 _MODEL_REF = re.compile(r"\{\{\s*models\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _PARAM_REF = re.compile(r"\{\{\s*params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+SUGGEST_IDEAS_TEXT = "Suggest ideas to improve this dashboard."
+SUGGEST_IDEAS_INSTRUCTION = (
+    "The user clicked Make suggestions -> Ideas for the dashboard. Do not modify the dashboard, its source "
+    "or its pinned tables; use only read-only tools. Review the current dashboard with q2dash_get_dashboard, "
+    "inspect catalog tables/columns and profile data as needed, then reply in chat with 3 to 5 concrete, "
+    "prioritized suggestions to improve it. Cover the most relevant gaps across data/models/metrics/KPIs, "
+    "chart choices, layout and text, interactions/filters, and validation. Refer to real component, title "
+    "and table names you see, and present the result clearly as suggestions, not as changes."
+)
 
 
 class EditorError(RuntimeError):
@@ -1080,16 +1089,25 @@ class EditorSession:
             return
         self._revalidate_selection()
 
-    def chat(self, text: str, payload: Mapping[str, Any] | None = None) -> None:
+    def _chat_turn(
+        self,
+        text: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        instruction_prompt: str | None = None,
+        read_only: bool = False,
+        use_focus: bool = True,
+        action_label: str = "send a message",
+    ) -> None:
         payload = payload or {}
         text = (text or "").strip()
         if not text:
             raise EditorError("Type a message first.")
         if self.dashboard is None:
             raise EditorError("Create or select a dashboard first.")
-        self._flush_pending(payload, action_label="send a message")
+        self._flush_pending(payload, action_label=action_label)
         self.flush_persist()
-        focus_prompt = self.focus_prompt()
+        focus_prompt = self.focus_prompt() if use_focus else ""
         before_qmd = self.qmd
         before_items = {
             (str(item.get("kind")), str(item.get("id")) if item.get("id") is not None else str(item.get("path")))
@@ -1104,6 +1122,8 @@ class EditorSession:
             self.headers,
             self.session_token,
             focus_prompt=focus_prompt or None,
+            instruction_prompt=instruction_prompt,
+            read_only=read_only,
         )
         self.dashboard = result.dashboard
         self.qmd = result.dashboard.working_qmd
@@ -1123,7 +1143,22 @@ class EditorSession:
         if self.qmd != before_qmd and new_fp != self.last_suggest_fp:
             self._generate_suggestions()
         self.list_dashboards()
+
+    def chat(self, text: str, payload: Mapping[str, Any] | None = None) -> None:
+        self._chat_turn(text, payload, action_label="send a message")
         self.status = "Draft updated"
+
+    def suggest_ideas(self, payload: Mapping[str, Any] | None = None) -> None:
+        """Ask the assistant for open, read-only suggestions about the current dashboard."""
+        self._chat_turn(
+            SUGGEST_IDEAS_TEXT,
+            payload,
+            instruction_prompt=SUGGEST_IDEAS_INSTRUCTION,
+            read_only=True,
+            use_focus=False,
+            action_label="ask for suggestions",
+        )
+        self.status = "Suggestions added to chat"
 
     def save(self, payload: Mapping[str, Any] | None = None) -> str:
         payload = payload or {}
@@ -1210,7 +1245,10 @@ class EditorSession:
         self.flush_persist()
         self.service.clear_messages(self.dashboard.id, self.user)
         self.messages = []
-        self.status = "Conversation cleared"
+        self.selection = None
+        self.suggestions = []
+        self.last_created_selection = None
+        self.status = "New conversation started"
 
     def update_editors(self, editor: str, *, add: bool) -> None:
         if self.dashboard is None:
@@ -1550,6 +1588,9 @@ class EditorSession:
                 return {"ok": True, "action": action, "status": self.status}
             if action == "chat":
                 self.chat(str(payload.get("text") or ""), payload)
+                return {"ok": True, "action": action, "status": self.status}
+            if action == "suggest_ideas":
+                self.suggest_ideas(payload)
                 return {"ok": True, "action": action, "status": self.status}
             if action == "suggest":
                 self._flush_pending(payload, action_label="suggest interactions")

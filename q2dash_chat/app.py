@@ -51,7 +51,6 @@ EDITOR_HTML = r"""
           <button id="q2-remove-editor" class="q2-btn" type="button">Remove</button>
         </div>
         <hr>
-        <button id="q2-clear-chat" class="q2-btn q2-btn-wide" type="button">Clear conversation</button>
         <button id="q2-delete-dashboard" class="q2-btn q2-btn-wide q2-btn-danger" type="button">Delete dashboard</button>
         <div id="q2-menu-info" class="q2-menu-info"></div>
       </div>
@@ -138,7 +137,11 @@ EDITOR_HTML = r"""
     </main>
 
     <aside class="q2-chat-pane" aria-label="Chat">
-      <div class="q2-chat-head"><strong>Chat</strong><span id="q2-chat-subtitle" class="q2-muted"></span></div>
+      <div class="q2-chat-head">
+        <strong>Chat</strong><span id="q2-chat-subtitle" class="q2-muted"></span>
+        <span class="q2-spacer"></span>
+        <button id="q2-new-chat" class="q2-btn q2-new-chat" type="button" title="Start a new conversation (keeps the dashboard draft)">New conversation</button>
+      </div>
       <div id="q2-chat-messages" class="q2-chat-messages" aria-live="polite"></div>
       <div id="q2-suggestions" class="q2-suggestions"></div>
       <div class="q2-composer">
@@ -148,7 +151,19 @@ EDITOR_HTML = r"""
         </div>
         <textarea id="q2-chat-input" rows="3" placeholder="Ask q2dash to inspect tables or build/edit the dashboard…"></textarea>
         <div class="q2-composer-actions">
-          <button id="q2-suggest" class="q2-btn" type="button" title="Ask for validated interaction suggestions">Suggest interactions</button>
+          <div class="q2-suggest-wrap">
+            <button id="q2-suggest" class="q2-btn" type="button" aria-haspopup="true" title="Ask the assistant for suggestions">Make suggestions</button>
+            <div id="q2-suggest-menu" class="q2-menu q2-suggest-menu" hidden>
+              <button type="button" class="q2-menu-item" id="q2-suggest-ideas">
+                <strong>Ideas for the dashboard</strong>
+                <small>Ask the assistant for open suggestions in chat</small>
+              </button>
+              <button type="button" class="q2-menu-item" id="q2-suggest-interactions">
+                <strong>Interactions and filters</strong>
+                <small>Get validated cards you can apply</small>
+              </button>
+            </div>
+          </div>
           <span class="q2-spacer"></span>
           <button id="q2-send" class="q2-btn q2-btn-primary" type="button">Send</button>
         </div>

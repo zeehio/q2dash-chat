@@ -486,6 +486,74 @@ class EditorFocusAndChatTests(EditorTestBase):
         self.assertEqual(state["selection"]["label"], "Segment")
         self.assertIsNotNone(state["selection"]["span"])
 
+
+    def test_suggest_ideas_is_read_only_chat_suggestions(self):
+        self.set_qmd(RICH_QMD)
+        before = self.editor.qmd
+        self.handler.responses = [LlmResponse(content="1. Add a KPI for total revenue.\n2. Add a category filter.")]
+        result = self.editor.handle({"action": "suggest_ideas"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.editor.qmd, before)
+        self.assertEqual(len(self.editor.undo_stack), 0)
+        self.assertEqual(self.editor.messages[-2].role, "user")
+        self.assertEqual(self.editor.messages[-2].content, "Suggest ideas to improve this dashboard.")
+        self.assertEqual(self.editor.messages[-1].role, "assistant")
+        self.assertIn("Add a KPI", self.editor.messages[-1].content)
+        call = self.llm.calls[-1]
+        system = call["messages"][0]["content"]
+        self.assertIn("Editor request context", system)
+        self.assertIn("Do not modify the dashboard", system)
+        self.assertNotIn("Focused editing context", system)
+        tool_names = {schema["function"]["name"] for schema in call["tools"]}
+        self.assertIn("q2dash_get_dashboard", tool_names)
+        self.assertIn("profile_table", tool_names)
+        for blocked in ("q2dash_apply_operation", "q2dash_set_source", "load_table_context", "unpin_table"):
+            self.assertNotIn(blocked, tool_names)
+
+    def test_suggest_ideas_blocks_mutating_tools_even_if_model_calls_them(self):
+        self.set_qmd(RICH_QMD)
+        before = self.editor.qmd
+        self.handler.responses = [
+            LlmResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="bad1",
+                        name="q2dash_apply_operation",
+                        arguments=json.dumps({"operation": {"op": "set_title", "title": "Hacked"}}),
+                    )
+                ]
+            ),
+            LlmResponse(content="I only have suggestions; I did not change the dashboard."),
+        ]
+        result = self.editor.handle({"action": "suggest_ideas"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.editor.qmd, before)
+        self.assertIn('title: "Local Sales Explorer"', self.editor.qmd)
+        trace = next(m for m in self.editor.messages if m.role == "tool")
+        self.assertIn("not available", trace.tool_result or "")
+        self.assertEqual(self.editor.messages[-1].role, "assistant")
+
+    def test_new_conversation_clears_chat_focus_and_suggestions_but_keeps_draft(self):
+        self.set_qmd(RICH_QMD)
+        plot = self.item(kind="plot", id="region_bars")
+        self.editor.select_component(path=plot["path"])
+        self.editor.handle({"action": "suggest", "base_revision": self.editor.revision})
+        self.assertTrue(self.editor.state()["suggestions"])
+        self.handler.responses = [LlmResponse(content="Hello.")]
+        self.assertTrue(self.editor.handle({"action": "chat", "text": "hi"})["ok"])
+        before_qmd = self.editor.qmd
+        result = self.editor.handle({"action": "clear_chat"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "New conversation started")
+        state = self.editor.state()
+        self.assertEqual(state["messages"], [])
+        self.assertIsNone(state["selection"])
+        self.assertIsNone(self.editor.selection)
+        self.assertEqual(state["suggestions"], [])
+        self.assertEqual(state["qmd"], before_qmd)
+        self.assertIsNotNone(state["welcome"])
+        self.assertTrue(state["welcome"]["tables"])
+
     def test_focused_chat_passes_component_context(self):
         self.set_qmd(RICH_QMD)
         plot = self.item(kind="plot", id="region_bars")

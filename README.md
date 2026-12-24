@@ -57,10 +57,18 @@ and can export a Shiny bundle to a folder for another process to publish.
   topics from their likely measures, dimensions and dates. If the dashboard has
   no title or theme, it suggests generic dashboard topics from the available
   tables; clicking a suggestion fills the chat composer.
-- **Interaction suggestions**: structural changes and the **Suggest
-  interactions** action produce up to three validated proposals (input filters
-  and click/row-click cross-filters) as Apply/Dismiss cards. Apply is atomic and
-  one undo step; stale cards cannot be applied.
+- **Make suggestions**: the composer button opens a menu with two paths:
+  **Ideas for the dashboard** asks the assistant for open, read-only suggestions
+  in chat (data/models/KPIs, charts, layout/text, interactions, validation) and
+  never edits the draft; **Interactions and filters** produces up to three
+  validated proposals (input filters and click/row-click cross-filters) as
+  Apply/Dismiss cards. Apply is atomic and one undo step; after Apply the
+  remaining cards are rebuilt against the new draft, and stale cards cannot be
+  applied.
+- **New conversation**: a visible button in the chat header clears the chat
+  transcript, focus/intent and suggestion cards (with confirmation) while keeping
+  the dashboard draft and undo history; the initial table/theme message then
+  reappears.
 - **Draft safety**: every committed change updates `working_qmd` with a
   ~1 s debounce without creating versions; Save is explicit. Unified per-session
   undo/redo covers QMD typing bursts, Canvas operations, chat turns and applied

@@ -504,6 +504,13 @@
     $("q2-preview-mode").value = S.preview_mode || "standalone";
     $("q2-undo").disabled = !S.can_undo && !qmdDirty;
     $("q2-redo").disabled = !S.can_redo;
+    var newChat = $("q2-new-chat");
+    if (newChat) {
+      newChat.disabled = !cur || !((S.messages || []).length);
+      newChat.title = (cur && (S.messages || []).length)
+        ? "Start a new conversation (keeps the dashboard draft)"
+        : "There are no messages to clear";
+    }
     $("q2-mode-edit").classList.toggle("active", (S.mode || "edit") === "edit");
     $("q2-mode-interact").classList.toggle("active", S.mode === "interact");
     var menuInfo = $("q2-menu-info");
@@ -905,7 +912,7 @@
       }
       if (action === "update_markdown") lastInlineAction = null;
     } else if (result) {
-      if (result.status && ["save", "publish", "export_bundle", "clone_selection", "delete_selection", "tab_add", "tab_rename", "tab_reorder", "tab_delete", "move_to_tab", "canvas_move", "update_markdown", "undo", "redo", "suggest", "apply_suggestion", "dismiss_suggestion", "add_editor", "remove_editor", "create_dashboard", "delete_dashboard", "clear_chat"].indexOf(action) >= 0) {
+      if (result.status && ["save", "publish", "export_bundle", "clone_selection", "delete_selection", "tab_add", "tab_rename", "tab_reorder", "tab_delete", "move_to_tab", "canvas_move", "update_markdown", "undo", "redo", "suggest", "suggest_ideas", "apply_suggestion", "dismiss_suggestion", "add_editor", "remove_editor", "create_dashboard", "delete_dashboard", "clear_chat"].indexOf(action) >= 0) {
         flash(result.status, false);
       }
       if (action === "update_markdown") {
@@ -1054,6 +1061,7 @@
   function closeMenus() {
     show($("q2-add-menu"), false);
     show($("q2-menu"), false);
+    show($("q2-suggest-menu"), false);
     closeTabMenu();
   }
 
@@ -1074,6 +1082,19 @@
     if (!S) return;
     if (!inlineGuard("suggest interactions")) return;
     sendAction(actionWithPending({ action: "suggest" }), { busy: true });
+  }
+
+  function suggestIdeas() {
+    if (!S) return;
+    if (!inlineGuard("ask for suggestions")) return;
+    sendAction(actionWithPending({ action: "suggest_ideas" }), { busy: true, top: true });
+  }
+
+  function startNewConversation() {
+    if (!S || !S.current || !(S.messages || []).length) return;
+    if (!inlineGuard("start a new conversation")) return;
+    if (!window.confirm("Start a new conversation? This clears the chat messages for this dashboard; your draft is not changed.")) return;
+    sendAction({ action: "clear_chat" }, { busy: true });
   }
 
   function topAction(name) {
@@ -1120,14 +1141,14 @@
       var menu = $("q2-menu");
       var willShow = menu.hidden;
       show(menu, willShow);
-      if (willShow) show($("q2-add-menu"), false);
+      if (willShow) { show($("q2-add-menu"), false); show($("q2-suggest-menu"), false); }
     });
     $("q2-add-toggle").addEventListener("click", function (ev) {
       ev.stopPropagation();
       var menu = $("q2-add-menu");
       var willShow = menu.hidden;
       show(menu, willShow);
-      if (willShow) show($("q2-menu"), false);
+      if (willShow) { show($("q2-menu"), false); show($("q2-suggest-menu"), false); }
     });
     Array.prototype.forEach.call(document.querySelectorAll("[data-add-kind]"), function (btn) {
       btn.addEventListener("click", function () { addFromMenu(btn.getAttribute("data-add-kind")); });
@@ -1137,6 +1158,7 @@
       if (!t || !t.closest) return;
       if (!t.closest("#q2-menu") && !t.closest("#q2-menu-toggle")) show($("q2-menu"), false);
       if (!t.closest("#q2-add-menu") && !t.closest("#q2-add-toggle")) show($("q2-add-menu"), false);
+      if (!t.closest("#q2-suggest-menu") && !t.closest("#q2-suggest")) show($("q2-suggest-menu"), false);
       if (!t.closest(".q2-tab-menu-pop")) closeTabMenu();
     });
     $("q2-add-editor").addEventListener("click", function () {
@@ -1147,12 +1169,7 @@
       if (!inlineGuard("change editors")) return;
       sendAction({ action: "remove_editor", editor: $("q2-editor-user").value || "" }, { busy: true });
     });
-    $("q2-clear-chat").addEventListener("click", function () {
-      if (!inlineGuard("clear the conversation")) return;
-      if (!window.confirm("Clear this dashboard's conversation?")) return;
-      show($("q2-menu"), false);
-      sendAction({ action: "clear_chat" }, { busy: true });
-    });
+    $("q2-new-chat").addEventListener("click", startNewConversation);
     $("q2-delete-dashboard").addEventListener("click", function () {
       if (!inlineGuard("delete the dashboard")) return;
       if (!S || !S.current) return;
@@ -1176,7 +1193,15 @@
     $("q2-delete").addEventListener("click", deleteSelection);
     $("q2-focus-clear").addEventListener("click", clearFocus);
     $("q2-send").addEventListener("click", sendChat);
-    $("q2-suggest").addEventListener("click", suggestInteractions);
+    $("q2-suggest").addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var menu = $("q2-suggest-menu");
+      var willShow = menu.hidden;
+      closeMenus();
+      show(menu, willShow);
+    });
+    $("q2-suggest-ideas").addEventListener("click", function () { closeMenus(); suggestIdeas(); });
+    $("q2-suggest-interactions").addEventListener("click", function () { closeMenus(); suggestInteractions(); });
     $("q2-chat-input").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); sendChat(); }
     });

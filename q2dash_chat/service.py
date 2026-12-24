@@ -92,7 +92,7 @@ class TurnResult:
     traces: list[ChatMessage] = field(default_factory=list)
 
 
-def tool_schemas() -> list[dict[str, Any]]:
+def tool_schemas(read_only: bool = False) -> list[dict[str, Any]]:
     def fn(name: str, description: str, properties: dict[str, Any] | None = None, required: list[str] | None = None) -> dict[str, Any]:
         return {
             "type": "function",
@@ -106,7 +106,7 @@ def tool_schemas() -> list[dict[str, Any]]:
                 },
             },
         }
-    return [
+    schemas = [
         fn("list_catalogs", "List Unity Catalog catalogs accessible to the viewer."),
         fn("list_schemas", "List schemas in a catalog.", {"catalog": {"type": "string"}}, ["catalog"]),
         fn("list_tables", "List tables in a catalog and schema.", {"catalog": {"type": "string"}, "schema": {"type": "string"}}, ["catalog", "schema"]),
@@ -131,6 +131,10 @@ def tool_schemas() -> list[dict[str, Any]]:
         }, ["full_name"]),
         fn("q2dash_validate", "Validate the working dashboard against live data using the dashboard source credentials."),
     ]
+    if read_only:
+        excluded = {"load_table_context", "unpin_table", "q2dash_apply_operation", "q2dash_set_source"}
+        schemas = [schema for schema in schemas if schema["function"]["name"] not in excluded]
+    return schemas
     # end
 
 
@@ -160,6 +164,7 @@ class ToolRuntime:
         source: DataSourceConfig,
         credentials: dict[str, str],
         catalog: CatalogService,
+        read_only: bool = False,
     ) -> None:
         self.service = service
         self.dashboard = dashboard
@@ -167,6 +172,7 @@ class ToolRuntime:
         self.source = source
         self.credentials = credentials
         self.catalog = catalog
+        self.read_only = read_only
         self.traces: list[dict[str, Any]] = []
 
     def execute(self, call: ToolCall) -> dict[str, Any]:
@@ -189,6 +195,8 @@ class ToolRuntime:
         return result
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.read_only and name in {"load_table_context", "unpin_table", "q2dash_apply_operation", "q2dash_set_source"}:
+            raise ValueError(f"tool {name!r} is not available while asking for read-only suggestions")
         if name == "list_catalogs":
             return {"catalogs": self.catalog.catalogs()}
         if name == "list_schemas":
@@ -492,6 +500,7 @@ class ChatService:
         catalog: CatalogService,
         source: DataSourceConfig,
         focus_prompt: str = "",
+        instruction_prompt: str = "",
     ) -> str:
         directory: list[dict[str, Any]] = []
         try:
@@ -518,6 +527,8 @@ class ChatService:
         ]
         if focus_prompt:
             parts.append("## Focused editing context\n" + focus_prompt)
+        if instruction_prompt:
+            parts.append("## Editor request context\n" + instruction_prompt)
         return "\n\n".join(parts)
 
     @staticmethod
@@ -549,6 +560,8 @@ class ChatService:
         session_token: str | None = None,
         request_id: str | None = None,
         focus_prompt: str | None = None,
+        instruction_prompt: str | None = None,
+        read_only: bool = False,
     ) -> TurnResult:
         text = text.strip()
         if not text:
@@ -563,14 +576,19 @@ class ChatService:
         request_id = request_id or uuid.uuid4().hex
         history = self.store.list_messages(dashboard_id, user, limit=self.config.history_limit)
         llm_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt(dashboard, catalog, source, focus_prompt or "")}
+            {
+                "role": "system",
+                "content": self._system_prompt(
+                    dashboard, catalog, source, focus_prompt or "", instruction_prompt or ""
+                ),
+            }
         ]
         for message in history:
             if message.role in ("user", "assistant") and message.content:
                 llm_messages.append({"role": message.role, "content": message.content})
         llm_messages.append({"role": "user", "content": text})
-        runtime = ToolRuntime(self, dashboard, user, source, credentials, catalog)
-        schemas = tool_schemas()
+        runtime = ToolRuntime(self, dashboard, user, source, credentials, catalog, read_only=read_only)
+        schemas = tool_schemas(read_only=read_only)
         reply = ""
         for _ in range(max(1, self.config.max_tool_rounds)):
             response: LlmResponse = self.llm.complete(

@@ -53,10 +53,12 @@ undo and conflict handling. The domain vocabulary is in
   - Below the Canvas: a collapsible QMD source panel with one editor showing
     the complete Working Draft with visible line numbers.
 - **Right sidebar**
+  - Chat header with **New conversation**.
   - Chat transcript and tool traces.
   - The active **Component Focus** chip or **Creation Intent** chip, with a
     clear button.
-  - Chat composer, **Suggest interactions** action and Send.
+  - Chat composer, **Make suggestions** menu (**Ideas for the dashboard** /
+    **Interactions and filters**) and Send.
 
 ### Narrow screens
 
@@ -312,6 +314,33 @@ from the dashboard's data source catalog and current title/theme:
 - If the catalog cannot be listed (for example missing credentials), the
   message explains that and still asks the user what domain to explore.
 
+### 7.2 New conversation
+
+The chat header has a visible **New conversation** button (disabled when the
+conversation is empty). After confirmation it clears the dashboard's chat
+transcript, the Component Focus or Creation Intent, and any pending suggestion
+cards. It does **not** change the Working Draft, pinned tables, Saved Versions
+or the undo/redo stack. With the transcript empty, the initial assistant
+message (section 7.1) is shown again.
+
+### 7.3 Make suggestions
+
+The composer has a **Make suggestions** button with a small menu:
+
+- **Ideas for the dashboard** sends a read-only turn to the assistant. The
+  visible user message is “Suggest ideas to improve this dashboard.” and the
+  system prompt adds an editor request context asking for 3–5 concrete,
+  prioritized suggestions (data/models/metrics/KPIs, chart choices, layout and
+  text, interactions/filters, validation) without modifying the dashboard.
+  Only read-only tools are offered (`q2dash_get_dashboard`, catalog listing,
+  `describe_table`, `profile_table`, validation); mutating tools
+  (`q2dash_apply_operation`, `q2dash_set_source`, `load_table_context`,
+  `unpin_table`) are omitted from the tool list and rejected at runtime if a
+  model still calls them. The reply is stored in the chat transcript; the
+  Working Draft is unchanged and no undo step is created.
+- **Interactions and filters** runs the validated interaction suggestion pass
+  described in section 8.
+
 ## 8. Interaction suggestions
 
 An **Interaction Suggestion** is a validated, optional proposal to connect
@@ -323,7 +352,7 @@ being generated.
 - After any committed structural change (creating, deleting or cloning
   components, inputs or models), including the chat turn that ends a Creation
   Intent.
-- When the user presses **Suggest interactions** in the chat area.
+- When the user presses **Make suggestions → Interactions and filters**.
 - Never while typing in the QMD or inline markdown editor and never on every
   render or chat message.
 - Only when at least two related pieces exist, for example a sidebar input not
@@ -487,7 +516,7 @@ switching dashboards:
     confirmation, never the last tab, implicit page materialized) and moving
     components across tabs (tab drop or **Move to tab…**) work and update the
     QMD accordingly; inputs are global sidebar parameters.
-13. **Suggestions**: after a structural change, and on **Suggest interactions**,
+13. **Suggestions**: after a structural change, and on **Make suggestions → Interactions and filters**,
     at most three validated suggestions appear as Apply/Dismiss cards; Apply is
     atomic and one undo step, Dismiss changes nothing, applying one rebuilds the
     remaining cards against the new revision so they stay applicable and keep
@@ -511,3 +540,11 @@ switching dashboards:
 18. **Responsive**: on narrow screens chat becomes a drawer, the left rail a
     menu, the QMD panel stays collapsible and the canvas scrolls horizontally
     at desktop width.
+19. **New conversation**: the chat header button is disabled for an empty
+    conversation; after confirmation it clears messages, focus/intent and
+    suggestion cards, keeps the Working Draft, pinned tables and undo history,
+    and the initial assistant message is shown again.
+20. **Ideas for the dashboard**: **Make suggestions → Ideas for the dashboard**
+    appends a read-only assistant turn to the chat with 3–5 suggestions, changes
+    no QMD/pinned tables and creates no undo step; mutating tools are neither
+    offered nor executable in that turn.
