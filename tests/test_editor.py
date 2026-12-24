@@ -554,6 +554,39 @@ class EditorFocusAndChatTests(EditorTestBase):
         self.assertIsNotNone(state["welcome"])
         self.assertTrue(state["welcome"]["tables"])
 
+
+    def test_chat_progress_reports_tool_name_and_thinking_phases(self):
+        self.set_qmd(RICH_QMD)
+        self.handler.responses = [
+            LlmResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="t1",
+                        name="list_tables",
+                        arguments=json.dumps({"catalog": "main", "schema": "main"}),
+                    )
+                ]
+            ),
+            LlmResponse(content="There are two tables."),
+        ]
+        events = []
+        result = self.editor.handle({"action": "chat", "text": "which tables exist?"}, progress=events.append)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([event["phase"] for event in events], ["thinking", "tool", "thinking"])
+        self.assertIsNone(events[0]["after_tool"])
+        self.assertEqual(events[1]["tool"], "list_tables")
+        self.assertEqual(events[1]["index"], 1)
+        self.assertEqual(events[1]["total"], 1)
+        self.assertEqual(events[2]["after_tool"], "list_tables")
+        self.assertEqual(self.editor.messages[-1].content, "There are two tables.")
+
+    def test_suggest_ideas_progress_is_reported(self):
+        self.handler.responses = [LlmResponse(content="Try a KPI.")]
+        events = []
+        result = self.editor.handle({"action": "suggest_ideas"}, progress=events.append)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([event["phase"] for event in events], ["thinking"])
+
     def test_focused_chat_passes_component_context(self):
         self.set_qmd(RICH_QMD)
         plot = self.item(kind="plot", id="region_bars")

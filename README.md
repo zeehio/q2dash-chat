@@ -65,6 +65,10 @@ and can export a Shiny bundle to a folder for another process to publish.
   Apply/Dismiss cards. Apply is atomic and one undo step; after Apply the
   remaining cards are rebuilt against the new draft, and stale cards cannot be
   applied.
+- **Progress feedback**: while a chat turn runs, an animated overlay cycles
+  verbs while the assistant is thinking and shows the tool being executed (for
+  example `profile_table` or `q2dash_apply_operation`) and the last completed
+  tool while it decides the next step.
 - **New conversation**: a visible button in the chat header clears the chat
   transcript, focus/intent and suggestion cards (with confirmation) while keeping
   the dashboard draft and undo history; the initial table/theme message then

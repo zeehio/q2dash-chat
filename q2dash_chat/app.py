@@ -1,6 +1,7 @@
 """Shiny for Python entry point for the QMD-first q2dash-chat editor."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -171,7 +172,18 @@ EDITOR_HTML = r"""
     </aside>
   </div>
   <div id="q2-overlay" class="q2-overlay" hidden></div>
-  <div id="q2-busy" class="q2-busy" hidden><div class="q2-busy-card">Working…</div></div>
+  <div id="q2-busy" class="q2-busy" hidden>
+    <div class="q2-busy-card" role="status" aria-live="polite">
+      <div class="q2-busy-main">
+        <div class="q2-busy-spinner" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div>
+          <div id="q2-busy-title" class="q2-busy-title">Thinking…</div>
+          <div id="q2-busy-sub" class="q2-busy-sub">Getting ready</div>
+        </div>
+      </div>
+      <div class="q2-busy-bar" aria-hidden="true"></div>
+    </div>
+  </div>
 </div>
 """
 
@@ -356,9 +368,29 @@ def create_app(
             payload = input.editor_action()
             if not isinstance(payload, dict):
                 return
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+
+            def on_progress(info: Any) -> None:
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, info)
+                except Exception:
+                    pass
+
+            async def pump_progress() -> None:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    try:
+                        await session.send_custom_message("q2dash-editor-progress", item)
+                    except Exception:
+                        pass
+
+            pump_task = asyncio.create_task(pump_progress())
             try:
                 editor = ensure_editor()
-                result = editor.handle(payload)
+                result = await asyncio.to_thread(editor.handle, payload, on_progress)
                 await push(result)
             except (AuthError, IdentityError, ConfigError, StoreError, Q2DashBridgeError, Exception) as exc:
                 if holder["editor"] is not None:
@@ -373,6 +405,15 @@ def create_app(
                         )
                     except Exception:
                         pass
+            finally:
+                try:
+                    queue.put_nowait(None)
+                except Exception:
+                    pass
+                try:
+                    await pump_task
+                except Exception:
+                    pass
 
         @reactive.effect
         @reactive.event(input.live_preview_event)

@@ -1098,6 +1098,7 @@ class EditorSession:
         read_only: bool = False,
         use_focus: bool = True,
         action_label: str = "send a message",
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         payload = payload or {}
         text = (text or "").strip()
@@ -1124,6 +1125,7 @@ class EditorSession:
             focus_prompt=focus_prompt or None,
             instruction_prompt=instruction_prompt,
             read_only=read_only,
+            progress=progress,
         )
         self.dashboard = result.dashboard
         self.qmd = result.dashboard.working_qmd
@@ -1144,11 +1146,22 @@ class EditorSession:
             self._generate_suggestions()
         self.list_dashboards()
 
-    def chat(self, text: str, payload: Mapping[str, Any] | None = None) -> None:
-        self._chat_turn(text, payload, action_label="send a message")
+    def chat(
+        self,
+        text: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._chat_turn(text, payload, action_label="send a message", progress=progress)
         self.status = "Draft updated"
 
-    def suggest_ideas(self, payload: Mapping[str, Any] | None = None) -> None:
+    def suggest_ideas(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         """Ask the assistant for open, read-only suggestions about the current dashboard."""
         self._chat_turn(
             SUGGEST_IDEAS_TEXT,
@@ -1157,6 +1170,7 @@ class EditorSession:
             read_only=True,
             use_focus=False,
             action_label="ask for suggestions",
+            progress=progress,
         )
         self.status = "Suggestions added to chat"
 
@@ -1475,7 +1489,11 @@ class EditorSession:
     # ------------------------------------------------------------------
     # Action dispatcher
     # ------------------------------------------------------------------
-    def handle(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def handle(
+        self,
+        payload: Mapping[str, Any],
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             return {"ok": False, "error": "Invalid editor action."}
         action = str(payload.get("action") or "")
@@ -1587,10 +1605,10 @@ class EditorSession:
                 self.status = "Moved to tab"
                 return {"ok": True, "action": action, "status": self.status}
             if action == "chat":
-                self.chat(str(payload.get("text") or ""), payload)
+                self.chat(str(payload.get("text") or ""), payload, progress=progress)
                 return {"ok": True, "action": action, "status": self.status}
             if action == "suggest_ideas":
-                self.suggest_ideas(payload)
+                self.suggest_ideas(payload, progress=progress)
                 return {"ok": True, "action": action, "status": self.status}
             if action == "suggest":
                 self._flush_pending(payload, action_label="suggest interactions")

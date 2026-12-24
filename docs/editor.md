@@ -341,6 +341,22 @@ The composer has a **Make suggestions** button with a small menu:
 - **Interactions and filters** runs the validated interaction suggestion pass
   described in section 8.
 
+### 7.4 Progress feedback
+
+While a chat or suggestion turn runs, the busy overlay is animated (bouncing
+dots and a sliding progress bar) and receives progress events from the server:
+
+- While the assistant is thinking, the title cycles through verbs (`Thinking…`,
+  `Planning…`, `Reasoning…`, `Reading the dashboard…`, ...). After a tool has
+  run, the subtitle mentions it while the assistant chooses the next step
+  (`After <tool> · choosing the next step`).
+- While a tool executes, the title shows a friendly action for known tools
+  (for example `Profiling columns…`, `Applying a dashboard edit…`,
+  `Validating the dashboard…`) and the subtitle shows the exact tool name
+  (`Tool: <name>`, with `(i/n)` when a round runs several tools).
+- The overlay disappears when the turn's state update arrives; progress events
+  received outside a busy turn are ignored.
+
 ## 8. Interaction suggestions
 
 An **Interaction Suggestion** is a validated, optional proposal to connect

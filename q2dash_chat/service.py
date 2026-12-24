@@ -562,6 +562,7 @@ class ChatService:
         focus_prompt: str | None = None,
         instruction_prompt: str | None = None,
         read_only: bool = False,
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> TurnResult:
         text = text.strip()
         if not text:
@@ -590,7 +591,18 @@ class ChatService:
         runtime = ToolRuntime(self, dashboard, user, source, credentials, catalog, read_only=read_only)
         schemas = tool_schemas(read_only=read_only)
         reply = ""
-        for _ in range(max(1, self.config.max_tool_rounds)):
+        last_tool: str | None = None
+
+        def notify(event: dict[str, Any]) -> None:
+            if progress is None:
+                return
+            try:
+                progress(event)
+            except Exception:
+                pass
+
+        for round_index in range(max(1, self.config.max_tool_rounds)):
+            notify({"phase": "thinking", "after_tool": last_tool, "round": round_index + 1})
             response: LlmResponse = self.llm.complete(
                 llm_messages,
                 schemas,
@@ -622,7 +634,17 @@ class ChatService:
                     ],
                 }
             )
-            for call in calls:
+            for call_index, call in enumerate(calls, start=1):
+                last_tool = call.name
+                notify(
+                    {
+                        "phase": "tool",
+                        "tool": call.name,
+                        "index": call_index,
+                        "total": len(calls),
+                        "round": round_index + 1,
+                    }
+                )
                 result = runtime.execute(call)
                 encoded = json.dumps(result, default=str)
                 if len(encoded) > TOOL_RESULT_LIMIT:

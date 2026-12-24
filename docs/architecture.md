@@ -119,6 +119,11 @@ Shiny custom messages in `app.py`; the browser client lives in
   available tables. The payload is cached per dashboard/title/subtitle and
   rendered as the initial assistant card (suggestion buttons fill the chat
   composer).
+- **Progress feedback**: `ChatService.run_turn(..., progress=...)` emits
+  `thinking`/`tool` events (including `after_tool` for the next thinking phase).
+  `app.py` runs editor actions in a worker thread, pumps those events to the
+  browser as `q2dash-editor-progress` custom messages, and the client updates
+  the animated busy overlay with cycling verbs and tool names.
 - **Make suggestions / new conversation**: the composer menu splits open
   dashboard ideas from validated interaction cards. *Ideas for the dashboard*
   runs a read-only chat turn (`suggest_ideas`): `ChatService.run_turn` receives

@@ -29,6 +29,27 @@
   var lastInlineAction = null;
 
   var busy = false;
+  var busyPhase = "starting";
+  var busyTool = null;
+  var busyAfterTool = null;
+  var busyToolIndex = 0;
+  var busyToolTotal = 0;
+  var busyVerbIndex = 0;
+  var busyVerbTimer = null;
+  var BUSY_VERBS = ["Thinking", "Planning", "Reasoning", "Reading the dashboard", "Shaping the response", "Checking details", "Connecting the dots", "Putting it together"];
+  var TOOL_LABELS = {
+    list_catalogs: "Listing catalogs",
+    list_schemas: "Listing schemas",
+    list_tables: "Listing tables",
+    describe_table: "Describing a table",
+    load_table_context: "Loading table context",
+    unpin_table: "Unpinning a table",
+    profile_table: "Profiling columns",
+    q2dash_get_dashboard: "Reading the dashboard",
+    q2dash_apply_operation: "Applying a dashboard edit",
+    q2dash_set_source: "Updating the dashboard source",
+    q2dash_validate: "Validating the dashboard",
+  };
   var flashTimer = null;
   var lastTopAction = null;
   var tabMenuPop = null;
@@ -46,9 +67,62 @@
   function show(node, visible) { if (node) node.hidden = !visible; }
   function setText(id, text) { var n = $(id); if (n) n.textContent = text || ""; }
 
+  function toolLabel(tool) {
+    if (!tool) return "Running a tool";
+    if (TOOL_LABELS[tool]) return TOOL_LABELS[tool];
+    return "Running " + String(tool).replace(/_/g, " ");
+  }
+
+  function updateBusyText() {
+    var title = $("q2-busy-title");
+    var sub = $("q2-busy-sub");
+    if (!title || !sub) return;
+    if (busyPhase === "tool" && busyTool) {
+      title.textContent = toolLabel(busyTool) + "…";
+      var counter = busyToolTotal > 1 ? (" (" + busyToolIndex + "/" + busyToolTotal + ")") : "";
+      sub.textContent = "Tool: " + busyTool + counter;
+    } else {
+      title.textContent = BUSY_VERBS[busyVerbIndex % BUSY_VERBS.length] + "…";
+      if (busyAfterTool) sub.textContent = "After " + busyAfterTool + " · choosing the next step";
+      else if (busyPhase === "thinking") sub.textContent = "Deciding what to do next";
+      else sub.textContent = "Getting ready";
+    }
+  }
+
+  function handleProgress(msg) {
+    if (!busy || !msg || typeof msg !== "object") return;
+    if (msg.phase === "tool") {
+      busyPhase = "tool";
+      busyTool = msg.tool || "tool";
+      busyToolIndex = Number(msg.index) || 0;
+      busyToolTotal = Number(msg.total) || 0;
+      updateBusyText();
+    } else if (msg.phase === "thinking") {
+      busyPhase = "thinking";
+      busyTool = null;
+      busyAfterTool = msg.after_tool || null;
+      updateBusyText();
+    }
+  }
+
   function setBusy(value) {
     busy = Boolean(value);
     show($("q2-busy"), busy);
+    if (busyVerbTimer) { clearInterval(busyVerbTimer); busyVerbTimer = null; }
+    if (busy) {
+      busyPhase = "starting";
+      busyTool = null;
+      busyAfterTool = null;
+      busyToolIndex = 0;
+      busyToolTotal = 0;
+      busyVerbIndex = 0;
+      updateBusyText();
+      busyVerbTimer = setInterval(function () {
+        if (!busy || busyPhase === "tool") return;
+        busyVerbIndex += 1;
+        updateBusyText();
+      }, 1500);
+    }
   }
 
   function flash(text, isError) {
@@ -1327,6 +1401,7 @@
     if (!window.Shiny || !window.Shiny.addCustomMessageHandler) { setTimeout(registerHandlers, 50); return; }
     window.Shiny.addCustomMessageHandler("q2dash-editor-state", handleStateMessage);
     window.Shiny.addCustomMessageHandler("q2dash-editor-preview", handlePreviewMessage);
+    window.Shiny.addCustomMessageHandler("q2dash-editor-progress", handleProgress);
   }
   registerHandlers();
 })();
