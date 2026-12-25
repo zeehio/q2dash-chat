@@ -138,10 +138,15 @@ class SdkVolumeClient:
             pass
 
     def write_text(self, path: str, text: str, overwrite: bool = True) -> None:
-        data = io.BytesIO(text.encode("utf-8"))
-        self.client.files.upload(path, contents=data, overwrite=overwrite)
+        self.write_bytes(path, text.encode("utf-8"), overwrite=overwrite)
 
     def read_text(self, path: str) -> str:
+        return self.read_bytes(path).decode("utf-8")
+
+    def write_bytes(self, path: str, data: bytes, overwrite: bool = True) -> None:
+        self.client.files.upload(path, contents=io.BytesIO(data), overwrite=overwrite)
+
+    def read_bytes(self, path: str) -> bytes:
         response = self.client.files.download(path)
         if hasattr(response, "contents"):
             response = response.contents
@@ -149,7 +154,7 @@ class SdkVolumeClient:
             data = response.read()
         else:
             data = response
-        return data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else str(data)
+        return bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
 
     def exists(self, path: str) -> bool:
         parent = path.rsplit("/", 1)[0] or "/"

@@ -78,6 +78,11 @@ EDITOR_HTML = r"""
             <button type="button" class="q2-menu-item" data-add-kind="plot">Plot</button>
             <button type="button" class="q2-menu-item" data-add-kind="table">Table</button>
             <button type="button" class="q2-menu-item" data-add-kind="kpi">KPI</button>
+            <button type="button" class="q2-menu-item" data-add-kind="gauge">Gauge</button>
+            <button type="button" class="q2-menu-item" data-add-kind="funnel">Funnel</button>
+            <button type="button" class="q2-menu-item" data-add-kind="pivot">Pivot</button>
+            <button type="button" class="q2-menu-item" data-add-kind="image">Image</button>
+            <button type="button" class="q2-menu-item" data-add-kind="button">Button</button>
             <button type="button" class="q2-menu-item" data-add-kind="input">Input</button>
           </div>
         </div>
@@ -115,6 +120,7 @@ EDITOR_HTML = r"""
               <select id="q2-move-tab-select" aria-label="Move to tab"></select>
               <button id="q2-move-tab" class="q2-btn" type="button">Move to tab</button>
             </span>
+            <button id="q2-replace-image" class="q2-btn" type="button" hidden>Replace image…</button>
             <button id="q2-clone" class="q2-btn" type="button">Clone</button>
             <button id="q2-delete" class="q2-btn q2-btn-danger" type="button">Delete</button>
           </div>
@@ -149,6 +155,17 @@ EDITOR_HTML = r"""
         <div id="q2-focus-chip" class="q2-focus-chip" hidden>
           <span id="q2-focus-chip-text"></span>
           <button id="q2-focus-clear" class="q2-chip-x" type="button" title="Clear focus">×</button>
+        </div>
+        <div id="q2-image-panel" class="q2-image-panel" hidden>
+          <div class="q2-image-panel-head">
+            <strong id="q2-image-panel-title">Image</strong>
+            <span id="q2-image-panel-hint" class="q2-muted"></span>
+          </div>
+          <div class="q2-image-panel-actions">
+            <button id="q2-image-upload" class="q2-btn" type="button">Upload image…</button>
+            <span id="q2-image-asset-path" class="q2-muted"></span>
+          </div>
+          <div id="q2-image-assets" class="q2-image-assets"></div>
         </div>
         <textarea id="q2-chat-input" rows="3" placeholder="Ask q2dash to inspect tables or build/edit the dashboard…"></textarea>
         <div class="q2-composer-actions">
@@ -204,8 +221,7 @@ def default_service_factory(config: Config, headers: dict[str, str]) -> ChatServ
         store = SqlAppStore(
             config.app_db_url or "",
             config.app_files_dir or "",
-            config.dashboards_table,
-            config.chat_messages_table,
+            config.table_prefix,
         )
     else:
         token = token_provider.token(headers)
@@ -233,7 +249,18 @@ def _assets_page() -> tuple[Any, ...]:
         ui.include_js(_ASSETS / name, method="inline")
         for name in ("codemirror_bundle.js", "editor.js")
     )
-    return (head, ui.HTML(EDITOR_HTML), *scripts)
+    uploader = ui.div(
+        ui.input_file(
+            "q2_image_upload",
+            None,
+            multiple=False,
+            accept=[".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"],
+        ),
+        id="q2-image-upload-host",
+        style="display:none",
+        **{"aria-hidden": "true"},
+    )
+    return (head, ui.HTML(EDITOR_HTML), uploader, *scripts)
 
 
 def create_app(
@@ -414,6 +441,25 @@ def create_app(
                     await pump_task
                 except Exception:
                     pass
+
+        @reactive.effect
+        @reactive.event(input.q2_image_upload)
+        async def _image_upload() -> None:
+            upload = input.q2_image_upload()
+            if isinstance(upload, dict):
+                upload = [upload]
+            if not isinstance(upload, list) or not upload:
+                return
+            editor = holder["editor"]
+            if editor is None:
+                return
+            try:
+                editor.error = ""
+                result = await asyncio.to_thread(editor.handle_image_upload, upload)
+                await push(result)
+            except Exception as exc:
+                editor.error = str(exc)
+                await push({"ok": False, "action": "image_upload", "error": str(exc)})
 
         @reactive.effect
         @reactive.event(input.live_preview_event)

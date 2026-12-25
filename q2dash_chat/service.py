@@ -17,14 +17,24 @@ from .catalog import CatalogError, CatalogService
 from .config import Config, ConfigError, DataSourceConfig
 from .identity import AuthError, current_user
 from .llm import LlmProvider, LlmResponse, ToolCall
-from .models import ChatMessage, Dashboard, utc_now
+from .models import ChatMessage, Dashboard, DashboardAsset, utc_now
 from .publisher import Publisher, PublisherError
 from .sources import source_credentials, source_dialect
-from .storage import PermissionError_, StoreError, WorkspaceStore
+from .storage import PermissionError_, StoreError, WorkspaceStore, new_id
 
 TOOL_RESULT_LIMIT = 12000
 TRACE_PREVIEW_LIMIT = 1500
 PREVIEW_MAX_ROWS = 1000
+ASSET_MAX_BYTES = 10 * 1024 * 1024
+IMAGE_UPLOAD_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+}
+IMAGE_UPLOAD_ACCEPT = ",".join(sorted(IMAGE_UPLOAD_TYPES))
 JSON_TOOL_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 QUALIFIED_TABLE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_`])"
@@ -220,24 +230,24 @@ class ToolRuntime:
             self.dashboard.pinned_tables = [t for t in self.dashboard.pinned_tables if t != full_name]
             return {"pinned_tables": list(self.dashboard.pinned_tables)}
         if name == "q2dash_get_dashboard":
-            info = self.service.bridge.inspect(self.dashboard.working_qmd, self.service.work_base())
+            info = self.service.bridge.inspect(self.dashboard.working_qmd, self.service.work_base(self.dashboard))
             return {"source": self.dashboard.working_qmd, "inspect": info}
         if name == "q2dash_apply_operation":
             operation = args.get("operation")
             if not isinstance(operation, dict):
                 raise ValueError("operation must be an object")
-            result = self.service.bridge.apply_operation(self.dashboard.working_qmd, self.service.work_base(), operation)
+            result = self.service.bridge.apply_operation(self.dashboard.working_qmd, self.service.work_base(self.dashboard), operation)
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "operation failed"))
             self.dashboard.working_qmd = str(result["text"])
-            info = self.service.bridge.inspect(self.dashboard.working_qmd, self.service.work_base())
+            info = self.service.bridge.inspect(self.dashboard.working_qmd, self.service.work_base(self.dashboard))
             return {"ok": True, "inspect": info}
         if name == "q2dash_set_source":
             source = args.get("source")
             if not isinstance(source, str):
                 raise ValueError("source must be a string")
             self.dashboard.working_qmd = source
-            info = self.service.bridge.inspect(source, self.service.work_base())
+            info = self.service.bridge.inspect(source, self.service.work_base(self.dashboard))
             return {"ok": True, "inspect": info}
         if name == "profile_table":
             full_name = str(args["full_name"])
@@ -262,9 +272,28 @@ class ToolRuntime:
             return cache[key]
         if name == "q2dash_validate":
             return self.service.bridge.validate_live(
-                self.dashboard.working_qmd, self.service.work_base(), dict(self.credentials)
+                self.dashboard.working_qmd, self.service.work_base(self.dashboard), dict(self.credentials)
             )
         raise ValueError(f"unknown tool {name!r}")
+
+
+def _image_bytes_match(extension: str, data: bytes) -> bool:
+    if extension == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if extension == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if extension == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if extension == ".svg":
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        lowered = text.lower()
+        return "<svg" in lowered and "</svg>" in lowered
+    return False
 
 
 def _stamp(index: int) -> str:
@@ -294,8 +323,109 @@ class ChatService:
         self._profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._live_preview: dict[str, Any] = {"key": None, "handle": None}
 
-    def work_base(self) -> str:
-        return tempfile.gettempdir()
+    def work_base(self, dashboard: Dashboard | None = None) -> str:
+        """Local working directory for q2dash validation/preview/bundle calls.
+
+        Uploaded assets live in the dashboard store (volume-backed); this
+        directory is a per-dashboard local mirror containing `assets/...` so
+        q2dash can resolve local image `src` paths relative to `base_dir`.
+        """
+        if dashboard is None:
+            return tempfile.gettempdir()
+        base = Path(tempfile.gettempdir()) / "q2dash-chat-work" / dashboard.id
+        base.mkdir(parents=True, exist_ok=True)
+        assets = {asset.relative_path: asset for asset in self.store.list_assets(dashboard.id)}
+        for relative_path, asset in assets.items():
+            target = base / relative_path
+            if target.is_file() and target.stat().st_size == asset.size_bytes:
+                continue
+            data = self.store.read_asset_file(dashboard, relative_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        assets_dir = base / "assets"
+        if assets_dir.is_dir():
+            for path in assets_dir.rglob("*"):
+                if path.is_file():
+                    relative = path.relative_to(base).as_posix()
+                    if relative not in assets:
+                        path.unlink()
+        return str(base)
+
+    def list_assets(self, dashboard_id: str, user: str) -> list[DashboardAsset]:
+        return self.store.list_assets(dashboard_id, user)
+
+    def save_uploaded_image(
+        self,
+        dashboard: Dashboard,
+        user: str,
+        filename: str,
+        data: bytes,
+        content_type: str | None = None,
+    ) -> tuple[DashboardAsset, bool]:
+        """Validate and store an uploaded image, deduplicating by sha256.
+
+        Returns `(asset, created)` where `created` is False when an existing
+        asset with identical bytes was reused.
+        """
+        original_name = Path(str(filename or "").replace("\\", "/")).name.strip()
+        if not original_name:
+            original_name = "image.png"
+        extension = Path(original_name).suffix.lower()
+        if extension not in IMAGE_UPLOAD_TYPES:
+            raise ValueError(
+                "unsupported image type; upload png, jpg/jpeg, gif, webp or svg"
+            )
+        if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
+            raise ValueError("image file is empty")
+        if len(data) > ASSET_MAX_BYTES:
+            raise ValueError("image is larger than the 10 MB upload limit")
+        raw = bytes(data)
+        declared_type = str(content_type or "").strip().lower()
+        if declared_type and declared_type != "application/octet-stream" and not declared_type.startswith("image/"):
+            raise ValueError("uploaded file is not an image")
+        if not _image_bytes_match(extension, raw):
+            raise ValueError(f"file contents do not match {extension} image format")
+        digest = hashlib.sha256(raw).hexdigest()
+        existing = self.store.find_asset_by_hash(dashboard.id, digest)
+        if existing is not None:
+            return existing, False
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(original_name).stem).strip(".-_").lower() or "image"
+        stem = stem[:60].rstrip(".-_") or "image"
+        used_paths = {asset.relative_path for asset in self.store.list_assets(dashboard.id)}
+        relative_path = f"assets/{stem}-{digest[:8]}{extension}"
+        suffix = 2
+        while relative_path in used_paths:
+            relative_path = f"assets/{stem}-{digest[:8]}-{suffix}{extension}"
+            suffix += 1
+        asset = DashboardAsset(
+            id=new_id(),
+            dashboard_id=dashboard.id,
+            relative_path=relative_path,
+            original_name=original_name,
+            content_type=IMAGE_UPLOAD_TYPES[extension],
+            size_bytes=len(raw),
+            sha256=digest,
+            created_by=user,
+            created_at=utc_now(),
+        )
+        self.store.write_asset_file(dashboard, relative_path, raw)
+        try:
+            self.store.add_asset(asset)
+        except Exception:
+            self.store.delete_asset_file(dashboard, relative_path)
+            raise
+        return asset, True
+
+    def delete_uploaded_asset(self, dashboard: Dashboard, asset: DashboardAsset) -> None:
+        try:
+            self.store.delete_asset_file(dashboard, asset.relative_path)
+        finally:
+            self.store.delete_asset(dashboard.id, asset.id)
+        work_assets = Path(self.work_base(dashboard)) / asset.relative_path
+        try:
+            work_assets.unlink()
+        except FileNotFoundError:
+            pass
 
     def skill(self) -> str:
         if self._skill is None:
@@ -327,7 +457,7 @@ class ChatService:
         source = self.config.source(data_source)
         qmd = starter_qmd(name, source.ggsql_uri)
         dashboard = self.store.create_dashboard(user, name, qmd, data_source)
-        info = self.bridge.inspect(qmd, self.work_base())
+        info = self.bridge.inspect(qmd, self.work_base(dashboard))
         if info.get("parse_ok"):
             dashboard.working_qmd = qmd
         return self.store.update_dashboard(dashboard, user)
@@ -366,7 +496,7 @@ class ChatService:
         dashboard, _version = self.save_dashboard(dashboard_id, user)
         with tempfile.TemporaryDirectory(prefix="q2dash-bundle-") as bundle_dir:
             built = self.bridge.bundle_python(
-                dashboard.working_qmd, self.work_base(), bundle_dir, None, self.config.export_requirements
+                dashboard.working_qmd, self.work_base(dashboard), bundle_dir, None, self.config.export_requirements
             )
             if not built.get("ok"):
                 raise PublisherError(built.get("error", "could not build Shiny bundle"))
@@ -382,7 +512,7 @@ class ChatService:
         root.mkdir(parents=True, exist_ok=True)
         target = root / f"{dashboard.slug}-{version}"
         built = self.bridge.bundle_python(
-            dashboard.working_qmd, self.work_base(), str(target), None, self.config.export_requirements
+            dashboard.working_qmd, self.work_base(dashboard), str(target), None, self.config.export_requirements
         )
         if not built.get("ok"):
             raise PublisherError(built.get("error", "could not build Shiny bundle"))
@@ -421,7 +551,7 @@ class ChatService:
             }
         return self.bridge.export_html(
             dashboard.working_qmd,
-            self.work_base(),
+            self.work_base(dashboard),
             credentials,
             tables=tables,
             max_rows=max_rows,
@@ -448,7 +578,7 @@ class ChatService:
         if handle is not None:
             self.bridge.live_destroy(handle)
         self._live_preview = {"key": None, "handle": None}
-        created = self.bridge.live_create(dashboard.working_qmd, self.work_base(), credentials)
+        created = self.bridge.live_create(dashboard.working_qmd, self.work_base(dashboard), credentials)
         if not created.get("ok"):
             return None, str(created.get("error") or "could not create live preview session")
         new_handle = created.get("handle")

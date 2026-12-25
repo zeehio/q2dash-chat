@@ -43,7 +43,7 @@ Whether the **Canvas** obtains its data through **Live Preview** or **Sample Pre
 _Avoid_: Preview mode (ambiguous with **Edit Mode** and **Interact Mode**)
 
 **Component**:
-A layout item of a **Dashboard** rendered on the **Canvas**: a plot, table, KPI or markdown card.
+A layout item of a **Dashboard** rendered on the **Canvas**: a plot, table, KPI, gauge, funnel, pivot, image, button or markdown card.
 _Avoid_: Widget, visual, card (except markdown card)
 
 **Input**:
@@ -55,8 +55,12 @@ The single **Component** or **Input** currently selected on the **Canvas**, whic
 _Avoid_: Selection, chat context, active item
 
 **Creation Intent**:
-A temporary chat focus for a requested new plot, table, KPI or input that has no QMD representation until the assistant applies it.
+A temporary chat focus for a requested new plot, table, KPI, gauge, funnel, pivot, image, button or input that has no QMD representation until the assistant applies it.
 _Avoid_: Placeholder, new-component mode
+
+**Dashboard Asset**:
+An uploaded image file stored under a **Dashboard**'s `assets/` folder in **App Files** (or the Databricks volume) and indexed in the `dashboard_assets` table with its relative path, original name, content type, size and sha256.
+_Avoid_: Attachment, file upload
 
 **Interaction Suggestion**:
 A validated, optional proposal to connect existing **Inputs**, **Components** and models through parameters, selections, filters or interaction settings.

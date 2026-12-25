@@ -113,6 +113,41 @@ _JS = r"""
       window.parent.Shiny.setInputValue("live_preview_event", { event: event, nonce: Date.now() + Math.random() }, { priority: "event" });
     }
   }
+  function tuplesFromValues(valuesMap, dims) {
+    if (!valuesMap || !Array.isArray(dims) || dims.length === 0) return null;
+    const lists = [];
+    for (const dim of dims) {
+      if (!Object.prototype.hasOwnProperty.call(valuesMap, dim)) return null;
+      const raw = valuesMap[dim];
+      const items = Array.isArray(raw) ? raw.slice() : [raw];
+      if (items.length === 0 || items.some(function (item) { return item === null || item === undefined; })) return null;
+      lists.push(items);
+    }
+    let rows = [[]];
+    for (const items of lists) {
+      const next = [];
+      for (const row of rows) {
+        for (const item of items) next.push(row.concat([item]));
+      }
+      rows = next;
+    }
+    return rows;
+  }
+  function dispatchAction(action) {
+    if (!action || typeof action !== "object") return;
+    if (action.type === "switch_tab") {
+      const button = document.querySelector('[data-dash-tab-target="' + String(action.tab || "").replace(/"/g, '\\"') + '"]');
+      if (button) button.click();
+      return;
+    }
+    if (action.type === "open_url") {
+      if (typeof action.url === "string" && /^(https?:\/\/|mailto:)/i.test(action.url.trim())) {
+        window.open(action.url, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+    send({ type: "action", action: action });
+  }
   function paramValue(el) {
     if (el.matches("select[multiple]")) return Array.from(el.selectedOptions).map(function (o) { return o.value; });
     if (el.matches('input[type="checkbox"]')) return el.checked;
@@ -160,6 +195,22 @@ _JS = r"""
     const t = event.target;
     if (!t || !t.closest) return;
     if (t.closest("[data-clear-selections]")) { send({ type: "clear_selections" }); return; }
+    const selectionEl = t.closest("[data-selection][data-values]");
+    if (selectionEl) {
+      const name = selectionEl.getAttribute("data-selection");
+      const def = selections[name];
+      let values = {};
+      try { values = JSON.parse(selectionEl.getAttribute("data-values") || "{}"); } catch (_) { return; }
+      const dims = def && Array.isArray(def.dimensions) && def.dimensions.length ? def.dimensions : Object.keys(values);
+      const rows = tuplesFromValues(values, dims);
+      if (rows) send({ type: "set_selection", name: name, columns: dims, rows: rows });
+      return;
+    }
+    const actionEl = t.closest("[data-action]");
+    if (actionEl) {
+      try { dispatchAction(JSON.parse(actionEl.getAttribute("data-action") || "{}")); } catch (_) {}
+      return;
+    }
     const tab = t.closest("[data-dash-tab-target]");
     if (tab) {
       const target = tab.dataset.dashTabTarget;

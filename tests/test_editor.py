@@ -86,8 +86,7 @@ class EditorTestBase(unittest.TestCase):
         self.store = SqlAppStore(
             self.config.app_db_url or "",
             self.config.app_files_dir or "",
-            self.config.dashboards_table,
-            self.config.chat_messages_table,
+            self.config.table_prefix,
         )
         self.store.ensure_ready()
         self.handler = ScriptedHandler()

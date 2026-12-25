@@ -7,8 +7,9 @@ domain vocabulary is in [`GLOSSARY.md`](../GLOSSARY.md).
 
 Editor behaviour — the QMD-first Canvas, the full-QMD source panel, focused
 chat, interaction suggestions, tabs, undo and conflict handling — is specified
-in [`docs/editor.md`](editor.md), [ADR 0008](adr/0008-qmd-first-canvas-editor.md)
-and [ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md). The
+in [`docs/editor.md`](editor.md), [ADR 0008](adr/0008-qmd-first-canvas-editor.md),
+[ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md) and
+[ADR 0010](adr/0010-first-class-components-chat-editor.md). The
 editor sections below describe the implemented architecture.
 
 ## Configuration axes
@@ -58,7 +59,7 @@ require `Q2DASH_AUTH=connect`.
      `load_table_context`, `describe_table`, `unpin_table`, `profile_table`
      (bounded aggregate profiling of columns: distinct/null counts, values,
      label lengths and numeric summaries; cached on the service);
-   - q2dash (installed `q2dash==0.2.0` wheel): inspect,
+   - q2dash (installed `q2dash==0.3.1` wheel): inspect,
      `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed
    descriptions/comments are fetched only when requested.
@@ -106,9 +107,14 @@ Shiny custom messages in `app.py`; the browser client lives in
   (plot/table query, KPI `.kpi` block, input `params.<name>`, markdown) with
   line numbers.
 - **Add flow**: Markdown inserts a card and opens the inline source editor;
-  Plot, Table, KPI and Input start a **Creation Intent** in chat with no
-  placeholder QMD. The assistant creates the needed model/metric/input and
-  component in one turn using q2dash studio operations.
+  Plot, Table, KPI, Gauge, Funnel, Pivot, Image, Button and Input start a
+  **Creation Intent** in chat with no placeholder QMD. The assistant creates
+  the needed model/metric/input and component in one turn using q2dash studio
+  operations. Image Creation Intents and selected `.image` components expose an
+  upload control (native Shiny file upload) and an asset picker of uploaded
+  images; Replace image updates `src` via `update_item` as one undo step, and an
+  uploaded asset that is never referenced is removed if its intent is cancelled
+  or its commit fails.
 - **Initial suggestions**: when a dashboard has no chat messages,
   `EditorSession._welcome_payload` calls `build_welcome` in
   `q2dash_chat/welcome.py` with the dashboard's catalog service. It lists
@@ -168,15 +174,22 @@ criteria live in [`docs/editor.md`](editor.md).
 
 **App Database + App Files (`Q2DASH_APP_BACKEND=sql`)**
 
-- SQLAlchemy tables `dashboards` and `chat_messages` (table names configurable
-  with `Q2DASH_DASHBOARDS_TABLE` / `Q2DASH_CHAT_TABLE`), created on startup with
-  `create_all`; no automatic migrations.
+- SQLAlchemy tables `dashboards`, `chat_messages` and `dashboard_assets`
+  (optional `Q2DASH_TABLE_PREFIX`, default empty, prepended to all three table
+  names), created on startup with `create_all`; no automatic migrations.
 - `dashboards` columns: `id, name, slug, owner, editors, files_path,
   current_version, working_qmd, pinned_tables, data_source,
   connect_content_guid, connect_content_url, publish_status, created_at,
   updated_at` (`editors`/`pinned_tables` stored as JSON text for portability).
 - `chat_messages`: `id, dashboard_id, created_at, user, role, content,
   tool_name, tool_args, tool_result, request_id`.
+- `dashboard_assets`: `id, dashboard_id, relative_path, original_name,
+  content_type, size_bytes, sha256, created_by, created_at`; file bytes live
+  under the dashboard’s `files_path/assets/` (volume-backed). Uploaded images
+  are validated server-side (png/jpg/jpeg/gif/webp/svg, max 10 MB), deduplicated
+  per dashboard by `sha256`, staged into a local per-dashboard work directory
+  used as q2dash `base_dir`, and listed in the Image Creation Intent / Replace
+  image UI.
 - Immutable QMD versions:
   `Q2DASH_APP_FILES_DIR/dashboards/<owner>/<slug>/versions/<version>/dashboard.qmd`.
 - `SqlAppStore` (`storage.py`) implements the same `WorkspaceStore` contract as
@@ -227,7 +240,7 @@ rendering engine.
 - `Q2DASH_PUBLISHER=none`: Publish is hidden; `ChatService.export_bundle` saves
   and writes a Shiny bundle to `Q2DASH_EXPORT_DIR/<slug>-<version>/` using
   `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
-  `shiny\nq2dash==0.2.0\n`). Exporting is not publishing. See
+  `shiny\nq2dash==0.3.1\n`). Exporting is not publishing. See
   [ADR 0006](adr/0006-local-bundle-export.md).
 - Before Save, Publish, Export bundle, sending a chat message or switching
   dashboards, valid pending QMD text is flushed; an unparseable QMD buffer or a

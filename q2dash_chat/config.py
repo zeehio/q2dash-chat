@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.2.0\n"
+DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.3.1\n"
 
 
 class ConfigError(ValueError):
@@ -62,8 +62,7 @@ class Config:
     catalog: str | None = None
     schema: str | None = None
     volume: str | None = None
-    dashboards_table: str = "dashboards"
-    chat_messages_table: str = "chat_messages"
+    table_prefix: str = ""
 
     # Identity / Connect
     user_header: str | None = None
@@ -94,12 +93,28 @@ class Config:
     history_limit: int = 40
 
     @property
+    def dashboards_table(self) -> str:
+        return f"{self.table_prefix}dashboards"
+
+    @property
+    def chat_messages_table(self) -> str:
+        return f"{self.table_prefix}chat_messages"
+
+    @property
+    def dashboard_assets_table(self) -> str:
+        return f"{self.table_prefix}dashboard_assets"
+
+    @property
     def dashboards_full_table(self) -> str:
         return f"`{self.catalog}`.`{self.schema}`.`{self.dashboards_table}`"
 
     @property
     def chat_full_table(self) -> str:
         return f"`{self.catalog}`.`{self.schema}`.`{self.chat_messages_table}`"
+
+    @property
+    def assets_full_table(self) -> str:
+        return f"`{self.catalog}`.`{self.schema}`.`{self.dashboard_assets_table}`"
 
     @property
     def volume_root(self) -> str:
@@ -196,8 +211,11 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     app_db_url = get("Q2DASH_APP_DB_URL")
     app_files_dir = get("Q2DASH_APP_FILES_DIR")
     catalog = schema = volume = None
-    dashboards_table = _ident("Q2DASH_DASHBOARDS_TABLE", get("Q2DASH_DASHBOARDS_TABLE") or "dashboards")
-    chat_messages_table = _ident("Q2DASH_CHAT_TABLE", get("Q2DASH_CHAT_TABLE") or "chat_messages")
+    table_prefix = get("Q2DASH_TABLE_PREFIX") or ""
+    if table_prefix and not _IDENTIFIER.match(table_prefix):
+        raise ConfigError(
+            f"Q2DASH_TABLE_PREFIX must be empty or a valid SQL identifier prefix, got {table_prefix!r}"
+        )
     databricks_host = None
     databricks_warehouse_id = get("Q2DASH_DATABRICKS_WAREHOUSE_ID") or get("DATABRICKS_WAREHOUSE_ID")
     if app_backend == "sql":
@@ -292,8 +310,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         catalog=catalog,
         schema=schema,
         volume=volume,
-        dashboards_table=dashboards_table,
-        chat_messages_table=chat_messages_table,
+        table_prefix=table_prefix,
         user_header=user_header,
         local_user=local_user,
         connect_audience=get("Q2DASH_CONNECT_INTEGRATION_GUID"),

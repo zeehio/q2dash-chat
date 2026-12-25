@@ -37,8 +37,9 @@ Required variables for this configuration:
 - `Q2DASH_APP_DB_URL` — SQLAlchemy URL for the **app database**
   (`sqlite:////absolute/path/app.sqlite`, `postgresql+psycopg://...`,
   `mysql+pymysql://...`). Required; no default. The app creates missing
-  `dashboards` and `chat_messages` tables on startup (`create_all`; no
-  automatic migrations).
+  `dashboards`, `chat_messages` and `dashboard_assets` tables on startup
+  (`create_all`; no automatic migrations). Optional `Q2DASH_TABLE_PREFIX`
+  (default empty, e.g. `q2dash_`) is prepended to all three table names.
 - `Q2DASH_APP_FILES_DIR` — absolute folder for app-owned files. Required; no
   default. Versions live at
   `Q2DASH_APP_FILES_DIR/dashboards/<owner>/<slug>/versions/<version>/dashboard.qmd`.
@@ -49,10 +50,10 @@ Required variables for this configuration:
 - `Q2DASH_DATA_SOURCES` — named dashboard data sources (see section 4).
 - Optional: `Q2DASH_USER` (default `local` when `Q2DASH_AUTH=local`),
   `Q2DASH_EXPORT_DIR` (enables “Export bundle”), `Q2DASH_EXPORT_REQUIREMENTS`
-  (default `shiny\nq2dash==0.2.0\n`), `Q2DASH_PREVIEW_MODE`
+  (default `shiny\nq2dash==0.3.1\n`), `Q2DASH_PREVIEW_MODE`
   (`auto|live|standalone`, default `auto`), `Q2DASH_LLM_MAX_TOKENS`,
   `Q2DASH_MAX_TOOL_ROUNDS` (default `24`), `Q2DASH_HISTORY_LIMIT`,
-  `Q2DASH_APP_NAME`.
+  `Q2DASH_APP_NAME`, `Q2DASH_TABLE_PREFIX`.
 
 ## 2. Posit Connect without Databricks
 
@@ -73,7 +74,7 @@ dashboard data and LLM calls use non-Databricks services.
    `Q2DASH_USER_HEADER` (default `X-Forwarded-User`), `CONNECT_SERVER`,
    `Q2DASH_APP_NAME`.
 4. Install `requirements.txt` (includes `posit-sdk`, `rsconnect-python`,
-   `databricks-sdk`, `sqlalchemy`, `sqlglot` and pinned `q2dash==0.2.0`) and
+   `databricks-sdk`, `sqlalchemy`, `sqlglot` and pinned `q2dash==0.3.1`) and
    deploy with a tool that respects `manifest.json`.
 
 **Persistence warning:** Posit Connect content filesystems can be reset on
@@ -107,10 +108,11 @@ python -m q2dash_chat.setup_sql > setup.sql
 ```
 
 Run `setup.sql` once in Databricks (SQL warehouse or `databricks sql`). It
-creates the schema, volume, and `dashboards` / `chat_messages` tables with the
-configured names (`Q2DASH_DASHBOARDS_TABLE`, `Q2DASH_CHAT_TABLE` optionally
-override table names). Grant the app user `USE CATALOG`, `USE SCHEMA`,
-`SELECT`/`MODIFY` on both tables and `READ VOLUME`/`WRITE VOLUME` on the volume.
+creates the schema, volume, and `dashboards` / `chat_messages` /
+`dashboard_assets` tables (optional `Q2DASH_TABLE_PREFIX`, default empty,
+prepended to all three names). Grant the app user `USE CATALOG`, `USE SCHEMA`,
+`SELECT`/`MODIFY` on all three tables and `READ VOLUME`/`WRITE VOLUME` on the
+volume.
 The app also runs `CREATE TABLE IF NOT EXISTS` and requires the volume root
 `/Volumes/<catalog>/<schema>/<volume>/q2dash` to exist.
 
@@ -282,7 +284,7 @@ editable state behind the Canvas, the full-QMD source panel and chat. See
   `Q2DASH_EXPORT_DIR/<slug>-<version>/`. The button is disabled with an
   explanation when `Q2DASH_EXPORT_DIR` is unset. Exporting does not publish or
   touch Connect; another process can deploy the bundle. Bundle requirements
-  default to `shiny\nq2dash==0.2.0\n` and can be overridden with
+  default to `shiny\nq2dash==0.3.1\n` and can be overridden with
   `Q2DASH_EXPORT_REQUIREMENTS`.
 - Before Save, Publish, Export bundle, sending a chat message or switching
   dashboards, valid pending QMD edits are flushed first. An unparseable local
@@ -295,14 +297,17 @@ editable state behind the Canvas, the full-QMD source panel and chat. See
 - The editor UI ships inside the package (`q2dash_chat/assets/`): `app.py`
   inlines `editor.css`, `editor.js`, `canvas_bridge.js` and the CodeMirror 6
   bundle into the page, so there is no CDN or Node build step at runtime (and
-  works offline/behind a firewall). `pyproject.toml` includes `assets/*` as
+  works offline/behind a firewall). The CodeMirror bundle is built from
+  `q2dash_chat/assets/codemirror_src/` (`npm ci && npm run build`); it highlights
+  Markdown, SQL in ggsql fences and schema-aware YAML inside the gauge, funnel,
+  pivot, image and button fenced divs. `pyproject.toml` includes `assets/*` as
   package data. The extracted Canvas iframe document also embeds
   `canvas_bridge.js` for Edit Mode selection and drag/resize handles.
 
 ## 8. Packages, manifests and deployment tools
 
 - Local install: `pip install -r requirements-local.txt` (core only:
-  `shiny`, `q2dash==0.2.0`, `sqlalchemy`, `sqlglot`).
+  `shiny`, `q2dash==0.3.1`, `sqlalchemy`, `sqlglot`).
 - Connect install: `pip install -r requirements.txt` (adds `posit-sdk`,
   `databricks-sdk`, `rsconnect-python`).
 - `pyproject.toml` exposes extras `databricks`, `connect` and `all`.

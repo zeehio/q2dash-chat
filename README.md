@@ -32,9 +32,11 @@ and can export a Shiny bundle to a folder for another process to publish.
   of truth. The Canvas is a real q2dash render with an **Edit / Interact**
   toggle: Edit selects components and inputs, shows move/resize handles and the
   tab bar; Interact drives dashboard filters, tabs and selections.
-- **Full-QMD source panel**: CodeMirror 6 with line numbers and
-  Markdown/ggsql highlighting. Selecting a component scrolls and highlights its
-  block; selecting an input highlights `params.<name>` in the frontmatter.
+- **Full-QMD source panel**: CodeMirror 6 with line numbers, Markdown/ggsql
+  highlighting and schema-aware YAML highlighting inside `.gauge`, `.funnel`,
+  `.pivot`, `.image` and `.button` bodies. Selecting a component scrolls and
+  highlights its block; selecting an input highlights `params.<name>` in the
+  frontmatter.
   Typing commits after a 500 ms debounce (Cmd/Ctrl+Enter applies immediately),
   invalid text keeps the last valid Canvas render and shows diagnostics, and
   external updates preserve cursor/scroll. Conflicts with local pending text
@@ -42,8 +44,12 @@ and can export a Shiny bundle to a folder for another process to publish.
 - **Direct manipulation**: drag/resize components on the 12-column grid
   (push-down placement, rollback on failure), drag a component onto another tab
   or use **Move to tab…**, clone/delete with confirmation, and add Markdown
-  inline. Add Plot, Table, KPI or Input starts a **Creation Intent** in chat so
-  the assistant creates the model/metric/input and component together.
+  inline. Add Plot, Table, KPI, Gauge, Funnel, Pivot, Image, Button or Input
+  starts a **Creation Intent** in chat so the assistant creates the
+  model/metric/input and component together. Image intents and selected images
+  support uploading images (stored in the dashboard's `assets/` folder and
+  indexed in `dashboard_assets`) or choosing a previously uploaded asset, with
+  an `https://` URL or existing relative path still allowed.
 - **Tabs**: add, rename title (double-click or menu), reorder by drag or menu,
   delete with confirmation (never the last tab); the first tab added to an
   implicit page materializes the existing page.
@@ -81,8 +87,9 @@ and can export a Shiny bundle to a folder for another process to publish.
 
 The complete behaviour specification is in
 [`docs/editor.md`](docs/editor.md), with
-[ADR 0008](docs/adr/0008-qmd-first-canvas-editor.md) and
-[ADR 0009](docs/adr/0009-focused-chat-and-interaction-suggestions.md).
+[ADR 0008](docs/adr/0008-qmd-first-canvas-editor.md),
+[ADR 0009](docs/adr/0009-focused-chat-and-interaction-suggestions.md) and
+[ADR 0010](docs/adr/0010-first-class-components-chat-editor.md).
 
 ### Data, LLM and publishing
 
@@ -205,7 +212,7 @@ Connect admin, persistence and role notes.
   CodeMirror 6 bundle (no CDN or Node build needed at runtime).
 - `app.py` — entrypoint (`shiny run app.py` or Connect).
 - `requirements.txt` / `requirements-local.txt` — full Connect dependencies
-  versus minimal local dependencies (pinned `q2dash==0.2.0`).
+  versus minimal local dependencies (pinned `q2dash==0.3.1`).
 - `manifest.databricks.json` / `manifest.no-databricks.json` — Connect
   manifest templates; copy one to `manifest.json` at deploy time.
 - `docs/editor.md` — behaviour specification for the QMD-first Canvas editor and focused chat.
@@ -226,5 +233,5 @@ python3 -m unittest discover -s tests -v
 
 The test suite uses fake LLM/catalog/publisher adapters and temporary SQLite
 databases, plus the real q2dash bridge for editor session tests; it does not
-need Databricks, Connect or network access. The q2dash 0.2.0 wheel from
+need Databricks, Connect or network access. The q2dash 0.3.1 wheel from
 `requirements-local.txt` is required.

@@ -1,8 +1,9 @@
 # Dashboard editor and focused chat
 
 Status: **implemented behaviour specification**. See
-[ADR 0008](adr/0008-qmd-first-canvas-editor.md) and
-[ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md).
+[ADR 0008](adr/0008-qmd-first-canvas-editor.md),
+[ADR 0009](adr/0009-focused-chat-and-interaction-suggestions.md) and
+[ADR 0010](adr/0010-first-class-components-chat-editor.md).
 
 This document is the behaviour specification for the q2dash-chat editor: the
 layout, the QMD-first Canvas, the QMD source panel, adding and arranging
@@ -121,6 +122,7 @@ mutation queue.
 | Markdown card | Selects the card, sets Component Focus, opens the inline markdown editor with keyboard focus, and scrolls/highlights the markdown block in the QMD panel. |
 | Plot or table | Selects the component, sets Component Focus in the chat and jumps/highlights the ggsql block in the QMD panel. Keyboard focus is not moved. |
 | KPI | Selects the KPI, sets Component Focus (including the linked metric definition) and jumps/highlights its `.kpi` block in the QMD panel. Keyboard focus is not moved. |
+| Gauge, funnel, pivot, image or button | Selects the component, sets Component Focus (with the linked definitions listed in §7) and jumps/highlights its fenced div in the QMD panel. Keyboard focus is not moved. In Edit Mode clicks anywhere inside nested controls (funnel stage buttons, pivot cells/headers, image active areas, action buttons) select the whole component and never fire its selection/action events; those interactions run only in Interact Mode. |
 | Sidebar input | Selects the parameter, sets Component Focus (including the `params.<name>` definition) and jumps/highlights `params.<name>` in the QMD frontmatter. The `.input` placeholder stays part of the context. |
 | Component just created from a Creation Intent | After it is committed, it is selected and keyboard focus moves to the chat composer, except for markdown, whose inline editor takes focus. |
 
@@ -159,8 +161,9 @@ or the QMD panel, not through an inline form.
 ### Palette
 
 `+ Add` in the Canvas toolbar opens a compact menu with **Markdown**, **Plot**,
-**Table**, **KPI** and **Input**. Clicking a menu entry adds or starts creating
-that item. Drag-and-drop from the palette is not part of v1.
+**Table**, **KPI**, **Gauge**, **Funnel**, **Pivot**, **Image**, **Button** and
+**Input** (in that order). Clicking a menu entry adds or starts creating that
+item. Drag-and-drop from the palette is not part of v1.
 
 ### Markdown
 
@@ -169,9 +172,10 @@ inline markdown editor immediately.
 
 ### Creation Intents
 
-Choosing Plot, Table, KPI or Input opens a **Creation Intent** in the chat: the
-composer shows a chip such as “Creating: plot” and takes keyboard focus. It
-does not insert a provisional component and does not send a message by itself.
+Choosing Plot, Table, KPI, Gauge, Funnel, Pivot, Image, Button or Input opens
+a **Creation Intent** in the chat: the composer shows a chip such as “Creating:
+plot” and takes keyboard focus. It does not insert a provisional component and
+does not send a message by itself.
 
 - Nothing changes in the QMD until the user describes what they want.
 - The intent can be cancelled with the chip's clear button or `Esc` before
@@ -197,6 +201,55 @@ does not insert a provisional component and does not send a message by itself.
 - **Input**: the assistant creates or updates the parameter definition and its
   `.input` placeholder with `upsert_param`. All q2dash parameter types are
   supported through the chat and QMD panel.
+- **Gauge**: the assistant reuses/creates a model and metric (`upsert_model`,
+  `upsert_metric`) and adds a `.gauge` via `add_item` (metric, optional
+  `min`/`max`/`target`, YAML `thresholds` with the semantic colours).
+- **Funnel**: the assistant reuses/creates the model and ordered stage metrics
+  and adds a `.funnel` via `add_item` (`stages` in display order, optional
+  `selection_dimension` and click selection).
+- **Pivot**: the assistant reuses/creates a model, ensures dimensions exist
+  and adds a `.pivot` via `add_item` (`model`, `rows`, one `columns`
+  dimension, `values` with `sum`/`avg`/`count`/`min`/`max`/`concat`, optional
+  `totals`/`subtotals`/`page_size`).
+- **Image**: the assistant adds a `.image` via `add_item` with an uploaded
+  asset path (`assets/<file>`), an `https://` URL or an existing relative
+  path, a required non-empty `alt`, and optional `title`/`caption`/`fit`,
+  static `areas` or `areas_model`. It never invents a local file path.
+- **Button**: the assistant adds a `.button` via `add_item` with a label,
+  optional style and one declarative action (`reset_selections`,
+  `reset_params`, `set_param` with valid modes/value, `switch_tab` for an
+  existing tab or an allowed `open_url`).
+
+### Image uploads and dashboard assets
+
+- The Image Creation Intent and a selected `.image` component show an image
+  panel with **Upload image…** (or **Replace image…** when an image is
+  selected), the currently attached asset path, and a picker of previously
+  uploaded assets for the current dashboard (original filename and
+  human-readable size).
+- Uploads use Shiny's native server-side file input/endpoint, not base64 in
+  editor actions. The server accepts `png`, `jpg`/`jpeg`, `gif`, `webp` and
+  `svg` only, rejects files over 10 MB, verifies extension and file content,
+  sanitizes the basename into a unique filename under the dashboard's
+  `assets/` folder (volume-backed), and stores metadata in the
+  `dashboard_assets` table (`relative_path`, `original_name`, `content_type`,
+  `size_bytes`, `sha256`, `created_by`, `created_at`).
+- Uploads are deduplicated per dashboard by `sha256`: uploading identical bytes
+  reuses the existing asset row/path. The original display name is retained
+  even when two different files share it.
+- In an Image Creation Intent the uploaded/selected asset path is attached to
+  the intent context for the assistant; cancelling/clearing the intent before
+  commit, or a failed commit that used a newly uploaded asset, removes that
+  unreferenced new asset. In **Replace image…** the upload and `update_item`
+  `src` update commit as one undo step; a failed commit removes a newly
+  created asset. Existing assets stay when image components are deleted. There
+  is no asset-delete UI in this version; assets are removed with their
+  dashboard.
+- Uploaded assets and the Working Draft are staged into a local per-dashboard
+  work directory passed as q2dash `base_dir`, so validation/inspect, Live
+  preview, Sample preview and Shiny bundle export resolve local image `src`
+  paths (and q2dash embeds them in standalone/Shiny output with its 5 MB /
+  20 MB warnings).
 
 ## 6. Editing surfaces
 
@@ -214,8 +267,12 @@ does not insert a provisional component and does not send a message by itself.
 ### 6.2 QMD source panel
 
 - One panel, one tab: the complete QMD, always with visible line numbers,
-  using CodeMirror 6 with Markdown highlighting and SQL highlighting inside
-  ggsql code fences.
+  using CodeMirror 6 with Markdown highlighting, SQL highlighting inside ggsql
+  code fences and schema-aware YAML highlighting inside the bodies of
+  `.gauge`, `.funnel`, `.pivot`, `.image` and `.button` fenced divs (known
+  keys and enum values use distinct schema colours; strings, numbers, booleans,
+  comments, lists and inline flow maps are highlighted; unknown keys/values
+  stay plain and diagnostics remain in the diagnostics list).
 - It is collapsible; selecting a component opens it when needed and
   scrolls/highlights the component's block. The panel does not replace the
   text selection while the user is typing.
@@ -282,8 +339,15 @@ region»”) with a clear button.
   title (when present), its QMD source fragment, and the definitions it relates
   to: models, metrics, inputs/params, dimensions and selections. For a KPI the
   linked metric definition is included; for an input its `params.<name>`
-  definition and placeholder are included. The context is bounded; the full
-  Working Draft is available through the existing dashboard inspection tool.
+  definition and placeholder are included. For a gauge the linked metric/model
+  and range/threshold config are included; for a funnel all stage metrics and
+  their models; for a pivot its model, used dimensions, emitted selections and
+  model params/selections; for an image its `areas_model`, emitted selections
+  and area action targets; for a button its action targets (parameter, tab or
+  URL). The structural fingerprint includes the component attrs/config so edits
+  to thresholds, stages, pivot values, image areas/actions or button actions
+  regenerate interaction suggestions. The context is bounded; the full Working
+  Draft is available through the existing dashboard inspection tool.
 - With a Component Focus chip, ambiguous requests (“change its colour”, “make
   it a table”) apply to that target, and the assistant prefers operations
   addressed to its exact id/path. If satisfying the request requires changing
@@ -384,6 +448,14 @@ results, but it only produces proposals.
 - Connect an existing input/parameter to models that do not use it yet.
 - Add click/brush selections between plots or tables and models (and their
   KPIs) that share a dimension.
+- Add filter_by wiring from declared funnel/pivot/image selections to models
+  sharing their dimensions (never an image's own selection to its
+  `areas_model`).
+- Suggest declarative buttons when a clear valid target exists:
+  `reset_selections` when selections exist, `reset_params` when parameters
+  exist, a `set_param` toggle for a `multi_select` parameter with choices, and
+  `switch_tab` when there are at least two explicit tabs; never auto-suggest
+  `open_url` or static image areas; dedupe by existing button/area actions.
 - Adjust existing `filter_by`, `self` and reset settings.
 - At most three suggestions per pass.
 - Do not propose new inputs or models unless the user explicitly asks for
@@ -498,7 +570,8 @@ switching dashboards:
    the same commit path; there is no separate visual state to drift.
 2. **Line jump**: clicking a plot/table in Edit Mode opens/highlights its ggsql
    block in the QMD panel; clicking a KPI highlights its `.kpi` block; clicking
-   a sidebar input highlights `params.<name>` in frontmatter; clicking markdown
+   a gauge/funnel/pivot/image/button highlights its fenced div; clicking a
+   sidebar input highlights `params.<name>` in frontmatter; clicking markdown
    highlights its markdown block and opens the inline editor.
 3. **Markdown inline editing**: Save/Cmd+Enter updates QMD and Canvas; Cancel/Esc
    leaves them unchanged (confirming if dirty); clicking outside does nothing.
@@ -507,10 +580,11 @@ switching dashboards:
    keeps the last valid render, and diagnostics are visible.
 5. **Add Markdown**: choosing Markdown inserts a card and opens the inline
    editor with keyboard focus.
-6. **Creation Intents**: choosing Plot, Table, KPI or Input sets a visible
-   intent chip, changes no QMD, and sends nothing; the first user message
-   creates the required model/metric/input and component in one turn, selects
-   the component and replaces the intent with Component Focus.
+6. **Creation Intents**: choosing Plot, Table, KPI, Gauge, Funnel, Pivot,
+   Image, Button or Input sets a visible intent chip, changes no QMD, and
+   sends nothing; the first user message creates the required
+   model/metric/input/selection and component in one turn, selects the
+   component and replaces the intent with Component Focus.
 7. **Models and KPIs**: creating a plot/table reuses or creates a model with
    `upsert_model` and references `{{models.<name>}}`, and the reply names the
    model; creating/editing a KPI goes through its metric definition with no
@@ -526,14 +600,16 @@ switching dashboards:
     with q2dash push-down; a failed commit rolls back; the edit Canvas keeps a
     desktop-width grid with horizontal scrolling on narrow screens.
 11. **Clone and delete**: Clone duplicates the selected target with a unique
-    id/name and keeps its definitions in one undo step; Delete confirms and is
-    undoable; plot/table/KPI titles and KPI metrics are edited via chat or QMD.
+    id/name and keeps its full configuration (including new-component YAML
+    bodies and companion selections) in one undo step; Delete confirms and is
+    undoable; titles/config are edited via chat or QMD.
 12. **Tabs**: adding, renaming (title only), reordering, deleting (with
     confirmation, never the last tab, implicit page materialized) and moving
     components across tabs (tab drop or **Move to tab…**) work and update the
     QMD accordingly; inputs are global sidebar parameters.
 13. **Suggestions**: after a structural change, and on **Make suggestions → Interactions and filters**,
-    at most three validated suggestions appear as Apply/Dismiss cards; Apply is
+    at most three validated suggestions (including funnel/pivot/image selection
+    wiring and valid button actions) appear as Apply/Dismiss cards; Apply is
     atomic and one undo step, Dismiss changes nothing, applying one rebuilds the
     remaining cards against the new revision so they stay applicable and keep
     the earlier change, and a card made stale by an unrelated edit cannot be
@@ -564,3 +640,21 @@ switching dashboards:
     appends a read-only assistant turn to the chat with 3–5 suggestions, changes
     no QMD/pinned tables and creates no undo step; mutating tools are neither
     offered nor executable in that turn.
+21. **Image upload & asset picker**: Image Creation Intent and selected
+    `.image` show Upload/Replace image and the uploaded asset list; uploads are
+    validated server-side (format, content, 10 MB), stored under dashboard
+    `assets/`, deduplicated by sha256, listed with filename and size, attached
+    to the Image intent or applied via `update_item` as one undo step; cancelling
+    an intent or a failed commit removes a newly uploaded unreferenced asset and
+    previously committed assets stay.
+22. **Edit vs Interact nested controls**: in Edit Mode clicking a funnel stage,
+    pivot cell/header, image active area or action button selects the component
+    and fires no selection/action; in Interact Mode those controls work as in
+    q2dash.
+23. **YAML schema highlighting**: QMD bodies of `.gauge`, `.funnel`, `.pivot`,
+    `.image` and `.button` highlight known keys and enum values plus generic
+    YAML tokens; frontmatter, Markdown and ggsql fences are unchanged;
+    diagnostics remain in the diagnostics list.
+24. **Table prefix**: workspace tables are `{prefix}dashboards`,
+    `{prefix}chat_messages` and `{prefix}dashboard_assets`, where prefix comes
+    only from optional `Q2DASH_TABLE_PREFIX` (default empty).

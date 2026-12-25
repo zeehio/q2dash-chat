@@ -10,11 +10,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
 
-from sqlalchemy import Column, MetaData, String, Table, Text, create_engine, delete, insert, select, update
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine, delete, insert, select, update
 
 from .config import Config
 from .identity import AuthError
-from .models import ChatMessage, Dashboard, utc_now
+from .models import ChatMessage, Dashboard, DashboardAsset, utc_now
 
 _VERSION = re.compile(r"^[A-Za-z0-9._-]+$")
 _SLUG_BAD = re.compile(r"[^a-z0-9]+")
@@ -35,6 +35,13 @@ def slugify(name: str) -> str:
 
 def new_id() -> str:
     return uuid.uuid4().hex
+
+
+def _check_asset_path(relative_path: str) -> str:
+    path = Path(relative_path)
+    if path.is_absolute() or ".." in path.parts or not relative_path.startswith("assets/"):
+        raise StoreError(f"invalid asset path {relative_path!r}")
+    return relative_path
 
 
 def dashboards_ddl(config: Config) -> str:
@@ -72,18 +79,35 @@ def chat_messages_ddl(config: Config) -> str:
 ) USING DELTA"""
 
 
+def dashboard_assets_ddl(config: Config) -> str:
+    return f"""CREATE TABLE IF NOT EXISTS {config.assets_full_table} (
+  id STRING NOT NULL,
+  dashboard_id STRING NOT NULL,
+  relative_path STRING NOT NULL,
+  original_name STRING NOT NULL,
+  content_type STRING NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  sha256 STRING NOT NULL,
+  created_by STRING NOT NULL,
+  created_at TIMESTAMP NOT NULL
+) USING DELTA"""
+
+
 def render_setup_sql(
     catalog: str,
     schema: str,
     volume: str,
     dashboards_table: str = "dashboards",
     chat_messages_table: str = "chat_messages",
+    dashboard_assets_table: str = "dashboard_assets",
 ) -> str:
     """Render Databricks workspace DDL for explicit Unity Catalog names."""
     pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     for label, value in [
         ("catalog", catalog), ("schema", schema), ("volume", volume),
-        ("dashboards table", dashboards_table), ("chat messages table", chat_messages_table),
+        ("dashboards table", dashboards_table),
+        ("chat messages table", chat_messages_table),
+        ("dashboard assets table", dashboard_assets_table),
     ]:
         if not pattern.match(value):
             raise StoreError(f"{label} must be a valid SQL identifier, got {value!r}")
@@ -123,6 +147,18 @@ CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{chat_messages_table}` (
   tool_result STRING,
   request_id STRING
 ) USING DELTA;
+
+CREATE TABLE IF NOT EXISTS `{catalog}`.`{schema}`.`{dashboard_assets_table}` (
+  id STRING NOT NULL,
+  dashboard_id STRING NOT NULL,
+  relative_path STRING NOT NULL,
+  original_name STRING NOT NULL,
+  content_type STRING NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  sha256 STRING NOT NULL,
+  created_by STRING NOT NULL,
+  created_at TIMESTAMP NOT NULL
+) USING DELTA;
 """
 
 
@@ -130,6 +166,7 @@ def setup_sql(config: Config) -> str:
     return render_setup_sql(
         config.catalog or "", config.schema or "", config.volume or "",
         config.dashboards_table, config.chat_messages_table,
+        config.dashboard_assets_table,
     )
 
 
@@ -146,6 +183,13 @@ class WorkspaceStore(Protocol):
     def save_version(self, dashboard_id: str, user: str, qmd: str) -> str: ...
     def get_version(self, dashboard_id: str, version: str, user: str) -> str: ...
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard: ...
+    def list_assets(self, dashboard_id: str, user: str | None = None) -> list[DashboardAsset]: ...
+    def add_asset(self, asset: DashboardAsset) -> DashboardAsset: ...
+    def find_asset_by_hash(self, dashboard_id: str, sha256: str) -> DashboardAsset | None: ...
+    def delete_asset(self, dashboard_id: str, asset_id: str) -> None: ...
+    def write_asset_file(self, dashboard: Dashboard, relative_path: str, data: bytes) -> None: ...
+    def read_asset_file(self, dashboard: Dashboard, relative_path: str) -> bytes: ...
+    def delete_asset_file(self, dashboard: Dashboard, relative_path: str) -> None: ...
 
 
 class MemoryStore:
@@ -155,6 +199,8 @@ class MemoryStore:
         self.dashboards: dict[str, Dashboard] = {}
         self.messages: dict[str, list[ChatMessage]] = {}
         self.versions: dict[tuple[str, str], str] = {}
+        self.assets: dict[str, list[DashboardAsset]] = {}
+        self.asset_files: dict[tuple[str, str], bytes] = {}
 
     def ensure_ready(self) -> None:
         return None
@@ -185,6 +231,7 @@ class MemoryStore:
         )
         self.dashboards[dashboard.id] = dashboard
         self.messages[dashboard.id] = []
+        self.assets[dashboard.id] = []
         return dashboard
 
     def get_dashboard(self, dashboard_id: str, user: str | None = None) -> Dashboard:
@@ -209,8 +256,11 @@ class MemoryStore:
             raise PermissionError_("only the owner can delete a dashboard")
         del self.dashboards[dashboard_id]
         self.messages.pop(dashboard_id, None)
+        self.assets.pop(dashboard_id, None)
         for key in [k for k in self.versions if k[0] == dashboard_id]:
             del self.versions[key]
+        for key in [k for k in self.asset_files if k[0] == dashboard_id]:
+            del self.asset_files[key]
 
     def update_editors(self, dashboard_id: str, user: str, editors: list[str]) -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)
@@ -261,6 +311,37 @@ class MemoryStore:
         except KeyError as exc:
             raise StoreError(f"unknown version {version!r}") from exc
 
+    def list_assets(self, dashboard_id: str, user: str | None = None) -> list[DashboardAsset]:
+        self.get_dashboard(dashboard_id, user)
+        return sorted(self.assets.get(dashboard_id, []), key=lambda asset: (asset.created_at, asset.id))
+
+    def add_asset(self, asset: DashboardAsset) -> DashboardAsset:
+        self.assets.setdefault(asset.dashboard_id, []).append(asset)
+        return asset
+
+    def find_asset_by_hash(self, dashboard_id: str, sha256: str) -> DashboardAsset | None:
+        for asset in self.assets.get(dashboard_id, []):
+            if asset.sha256 == sha256:
+                return asset
+        return None
+
+    def delete_asset(self, dashboard_id: str, asset_id: str) -> None:
+        self.assets[dashboard_id] = [
+            asset for asset in self.assets.get(dashboard_id, []) if asset.id != asset_id
+        ]
+
+    def write_asset_file(self, dashboard: Dashboard, relative_path: str, data: bytes) -> None:
+        _check_asset_path(relative_path)
+        self.asset_files[(dashboard.id, relative_path)] = bytes(data)
+
+    def read_asset_file(self, dashboard: Dashboard, relative_path: str) -> bytes:
+        _check_asset_path(relative_path)
+        return self.asset_files[(dashboard.id, relative_path)]
+
+    def delete_asset_file(self, dashboard: Dashboard, relative_path: str) -> None:
+        _check_asset_path(relative_path)
+        self.asset_files.pop((dashboard.id, relative_path), None)
+
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)
         if not dashboard.can_edit(user):
@@ -298,6 +379,10 @@ class LocalStore(MemoryStore):
         self.versions = {}
         for path in (self.root / "versions").glob("*/*.qmd"):
             self.versions[(path.parent.name, path.stem)] = path.read_text(encoding="utf-8")
+        self.assets = {
+            key: [DashboardAsset(**asset) for asset in values]
+            for key, values in raw.get("assets", {}).items()
+        }
 
     def _persist(self) -> None:
         state = {
@@ -305,6 +390,10 @@ class LocalStore(MemoryStore):
             "messages": {
                 key: [asdict(message) for message in values]
                 for key, values in self.messages.items()
+            },
+            "assets": {
+                key: [asdict(asset) for asset in values]
+                for key, values in self.assets.items()
             },
         }
         tmp = self._state_file.with_suffix(".tmp")
@@ -346,6 +435,29 @@ class LocalStore(MemoryStore):
         self._persist()
         return version
 
+    def add_asset(self, asset: DashboardAsset) -> DashboardAsset:
+        result = super().add_asset(asset)
+        self._persist()
+        return result
+
+    def _asset_file_path(self, dashboard_id: str, relative_path: str) -> Path:
+        _check_asset_path(relative_path)
+        return self.root / "asset-files" / dashboard_id / relative_path
+
+    def write_asset_file(self, dashboard: Dashboard, relative_path: str, data: bytes) -> None:
+        path = self._asset_file_path(dashboard.id, relative_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def read_asset_file(self, dashboard: Dashboard, relative_path: str) -> bytes:
+        return self._asset_file_path(dashboard.id, relative_path).read_bytes()
+
+    def delete_asset_file(self, dashboard: Dashboard, relative_path: str) -> None:
+        try:
+            self._asset_file_path(dashboard.id, relative_path).unlink()
+        except FileNotFoundError:
+            pass
+
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
         result = super().set_publish(dashboard_id, user, guid, url, status)
         self._persist()
@@ -360,6 +472,7 @@ class DatabricksStore:
         "pinned_tables, data_source, connect_content_guid, connect_content_url, publish_status, created_at, updated_at"
     )
     MESSAGE_COLUMNS = "id, dashboard_id, created_at, user, role, content, tool_name, tool_args, tool_result, request_id"
+    ASSET_COLUMNS = "id, dashboard_id, relative_path, original_name, content_type, size_bytes, sha256, created_by, created_at"
 
     def __init__(self, config: Config, sql: SqlClient, volumes: VolumeClient) -> None:
         self.config = config
@@ -374,6 +487,7 @@ class DatabricksStore:
             )
         self.sql.execute(dashboards_ddl(self.config))
         self.sql.execute(chat_messages_ddl(self.config))
+        self.sql.execute(dashboard_assets_ddl(self.config))
 
     def _row_to_dashboard(self, row: dict[str, Any]) -> Dashboard:
         def value(name: str, default: Any = None) -> Any:
@@ -486,6 +600,7 @@ class DatabricksStore:
         if not dashboard.is_owner(user):
             raise PermissionError_("only the owner can delete a dashboard")
         self.sql.execute(f"DELETE FROM {self.config.chat_full_table} WHERE dashboard_id = :id", {"id": dashboard_id})
+        self.sql.execute(f"DELETE FROM {self.config.assets_full_table} WHERE dashboard_id = :id", {"id": dashboard_id})
         self.sql.execute(f"DELETE FROM {self.config.dashboards_full_table} WHERE id = :id", {"id": dashboard_id})
         self.volumes.delete(dashboard.files_path)
 
@@ -558,6 +673,85 @@ class DatabricksStore:
             raise StoreError(f"invalid version {version!r}")
         return self.volumes.read_text(f"{dashboard.files_path}/versions/{version}/dashboard.qmd")
 
+    @staticmethod
+    def _row_to_asset(row: dict[str, Any]) -> DashboardAsset:
+        def text(name: str, default: str = "") -> str:
+            value = row.get(name, default)
+            if hasattr(value, "asDict"):
+                value = value.asDict()
+            return default if value is None else str(value)
+        def integer(name: str) -> int:
+            value = row.get(name, 0)
+            return int(value) if value is not None else 0
+        return DashboardAsset(
+            id=text("id"),
+            dashboard_id=text("dashboard_id"),
+            relative_path=text("relative_path"),
+            original_name=text("original_name"),
+            content_type=text("content_type"),
+            size_bytes=integer("size_bytes"),
+            sha256=text("sha256"),
+            created_by=text("created_by"),
+            created_at=text("created_at"),
+        )
+
+    def list_assets(self, dashboard_id: str, user: str | None = None) -> list[DashboardAsset]:
+        self.get_dashboard(dashboard_id, user)
+        rows = self.sql.query(
+            f"SELECT {self.ASSET_COLUMNS} FROM {self.config.assets_full_table} "
+            "WHERE dashboard_id = :id ORDER BY created_at ASC, id ASC",
+            {"id": dashboard_id},
+        )
+        return [self._row_to_asset(row) for row in rows]
+
+    def add_asset(self, asset: DashboardAsset) -> DashboardAsset:
+        self.get_dashboard(asset.dashboard_id)
+        self.sql.execute(
+            f"INSERT INTO {self.config.assets_full_table} ({self.ASSET_COLUMNS}) VALUES ("
+            ":id, :dashboard_id, :relative_path, :original_name, :content_type, "
+            ":size_bytes, :sha256, :created_by, :created_at)",
+            {
+                "id": asset.id,
+                "dashboard_id": asset.dashboard_id,
+                "relative_path": asset.relative_path,
+                "original_name": asset.original_name,
+                "content_type": asset.content_type,
+                "size_bytes": asset.size_bytes,
+                "sha256": asset.sha256,
+                "created_by": asset.created_by,
+                "created_at": asset.created_at,
+            },
+        )
+        return asset
+
+    def find_asset_by_hash(self, dashboard_id: str, sha256: str) -> DashboardAsset | None:
+        rows = self.sql.query(
+            f"SELECT {self.ASSET_COLUMNS} FROM {self.config.assets_full_table} "
+            "WHERE dashboard_id = :dashboard AND sha256 = :sha256 LIMIT 1",
+            {"dashboard": dashboard_id, "sha256": sha256},
+        )
+        return self._row_to_asset(rows[0]) if rows else None
+
+    def delete_asset(self, dashboard_id: str, asset_id: str) -> None:
+        self.sql.execute(
+            f"DELETE FROM {self.config.assets_full_table} WHERE dashboard_id = :dashboard AND id = :id",
+            {"dashboard": dashboard_id, "id": asset_id},
+        )
+
+    def write_asset_file(self, dashboard: Dashboard, relative_path: str, data: bytes) -> None:
+        _check_asset_path(relative_path)
+        parent = f"{dashboard.files_path}/assets"
+        self.volumes.make_directory(parent)
+        self.volumes.write_bytes(f"{dashboard.files_path}/{relative_path}", data, overwrite=True)
+
+    def read_asset_file(self, dashboard: Dashboard, relative_path: str) -> bytes:
+        _check_asset_path(relative_path)
+        return self.volumes.read_bytes(f"{dashboard.files_path}/{relative_path}")
+
+    def delete_asset_file(self, dashboard: Dashboard, relative_path: str) -> None:
+        _check_asset_path(relative_path)
+        self.volumes.delete(f"{dashboard.files_path}/{relative_path}")
+
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)
         if not dashboard.can_edit(user):
@@ -583,6 +777,8 @@ class SqlClient(Protocol):
 class VolumeClient(Protocol):
     def write_text(self, path: str, text: str, overwrite: bool = True) -> None: ...
     def read_text(self, path: str) -> str: ...
+    def write_bytes(self, path: str, data: bytes, overwrite: bool = True) -> None: ...
+    def read_bytes(self, path: str) -> bytes: ...
     def exists(self, path: str) -> bool: ...
     def make_directory(self, path: str) -> None: ...
     def delete(self, path: str) -> None: ...
@@ -591,9 +787,12 @@ class VolumeClient(Protocol):
 class SqlAppStore:
     """SQLAlchemy app database + local folder for non-Databricks deployments."""
 
-    def __init__(self, db_url: str, files_dir: str | Path, dashboards_table: str = "dashboards", chat_messages_table: str = "chat_messages") -> None:
+    def __init__(self, db_url: str, files_dir: str | Path, table_prefix: str = "") -> None:
         self.db_url = db_url
         self.files_dir = Path(files_dir)
+        dashboards_table = f"{table_prefix}dashboards"
+        chat_messages_table = f"{table_prefix}chat_messages"
+        dashboard_assets_table = f"{table_prefix}dashboard_assets"
         connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
         self.engine = create_engine(db_url, future=True, connect_args=connect_args)
         self.metadata = MetaData()
@@ -627,6 +826,18 @@ class SqlAppStore:
             Column("tool_args", Text, nullable=True),
             Column("tool_result", Text, nullable=True),
             Column("request_id", String(255), nullable=True),
+        )
+        self.assets = Table(
+            dashboard_assets_table, self.metadata,
+            Column("id", String(64), primary_key=True),
+            Column("dashboard_id", String(64), nullable=False),
+            Column("relative_path", Text, nullable=False),
+            Column("original_name", Text, nullable=False),
+            Column("content_type", String(128), nullable=False),
+            Column("size_bytes", Integer, nullable=False),
+            Column("sha256", String(64), nullable=False),
+            Column("created_by", String(255), nullable=False),
+            Column("created_at", String(64), nullable=False),
         )
 
     def ensure_ready(self) -> None:
@@ -730,6 +941,7 @@ class SqlAppStore:
             raise PermissionError_("only the owner can delete a dashboard")
         with self.engine.begin() as conn:
             conn.execute(delete(self.messages).where(self.messages.c.dashboard_id == dashboard_id))
+            conn.execute(delete(self.assets).where(self.assets.c.dashboard_id == dashboard_id))
             conn.execute(delete(self.dashboards).where(self.dashboards.c.id == dashboard_id))
         shutil.rmtree(dashboard.files_path, ignore_errors=True)
 
@@ -791,6 +1003,72 @@ class SqlAppStore:
         if not path.is_file():
             raise StoreError(f"unknown version {version!r}")
         return path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _row_to_asset(row: Any) -> DashboardAsset:
+        data = dict(row._mapping)
+        return DashboardAsset(
+            id=str(data["id"]),
+            dashboard_id=str(data["dashboard_id"]),
+            relative_path=str(data["relative_path"]),
+            original_name=str(data["original_name"]),
+            content_type=str(data["content_type"]),
+            size_bytes=int(data["size_bytes"]),
+            sha256=str(data["sha256"]),
+            created_by=str(data["created_by"]),
+            created_at=str(data["created_at"]),
+        )
+
+    def list_assets(self, dashboard_id: str, user: str | None = None) -> list[DashboardAsset]:
+        self.get_dashboard(dashboard_id, user)
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(self.assets).where(self.assets.c.dashboard_id == dashboard_id)
+            ).all()
+        return sorted((self._row_to_asset(r) for r in rows), key=lambda a: (a.created_at, a.id))
+
+    def add_asset(self, asset: DashboardAsset) -> DashboardAsset:
+        self.get_dashboard(asset.dashboard_id)
+        with self.engine.begin() as conn:
+            conn.execute(insert(self.assets).values(**asset.to_dict()))
+        return asset
+
+    def find_asset_by_hash(self, dashboard_id: str, sha256: str) -> DashboardAsset | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self.assets).where(
+                    self.assets.c.dashboard_id == dashboard_id,
+                    self.assets.c.sha256 == sha256,
+                )
+            ).first()
+        return self._row_to_asset(row) if row is not None else None
+
+    def delete_asset(self, dashboard_id: str, asset_id: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                delete(self.assets).where(
+                    self.assets.c.dashboard_id == dashboard_id,
+                    self.assets.c.id == asset_id,
+                )
+            )
+
+    def _asset_file_path(self, dashboard: Dashboard, relative_path: str) -> Path:
+        _check_asset_path(relative_path)
+        return Path(dashboard.files_path) / relative_path
+
+    def write_asset_file(self, dashboard: Dashboard, relative_path: str, data: bytes) -> None:
+        path = self._asset_file_path(dashboard, relative_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def read_asset_file(self, dashboard: Dashboard, relative_path: str) -> bytes:
+        return self._asset_file_path(dashboard, relative_path).read_bytes()
+
+    def delete_asset_file(self, dashboard: Dashboard, relative_path: str) -> None:
+        try:
+            self._asset_file_path(dashboard, relative_path).unlink()
+        except FileNotFoundError:
+            pass
 
     def set_publish(self, dashboard_id: str, user: str, guid: str, url: str, status: str = "published") -> Dashboard:
         dashboard = self.get_dashboard(dashboard_id, user)

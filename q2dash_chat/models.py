@@ -64,3 +64,29 @@ class ChatMessage:
             "tool_result": self.tool_result,
             "request_id": self.request_id,
         }
+
+
+@dataclass
+class DashboardAsset:
+    id: str
+    dashboard_id: str
+    relative_path: str
+    original_name: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    created_by: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "dashboard_id": self.dashboard_id,
+            "relative_path": self.relative_path,
+            "original_name": self.original_name,
+            "content_type": self.content_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+        }

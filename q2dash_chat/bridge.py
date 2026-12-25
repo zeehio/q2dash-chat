@@ -58,7 +58,9 @@ class NativeQ2DashBridge:
         if not inspected.get("parse_ok"):
             return {"ok": False, "error": inspected.get("parse_error", "invalid dashboard"), "parse_ok": False, "diagnostics": inspected.get("diagnostics", [])}
         raw_dashboard = inspected.get("raw_dashboard")
-        created = json.loads(self.native.dash_create(json.dumps(raw_dashboard), "", json.dumps(credentials)))
+        created = json.loads(
+            self.native.dash_create(json.dumps(raw_dashboard), "", json.dumps(credentials), base_dir)
+        )
         if not created.get("ok"):
             return {"ok": False, "error": created.get("error", "dashboard validation failed"), "parse_ok": True, "diagnostics": inspected.get("diagnostics", [])}
         handle = created["handle"]
@@ -130,7 +132,9 @@ class NativeQ2DashBridge:
             return {"ok": False, "error": inspected.get("parse_error", "invalid dashboard")}
         raw_dashboard = inspected.get("raw_dashboard")
         return json.loads(
-            self.native.dash_create(json.dumps(raw_dashboard), "", json.dumps(credentials))
+            self.native.dash_create(
+                json.dumps(raw_dashboard), "", json.dumps(credentials), base_dir
+            )
         )
 
     def live_destroy(self, handle: int) -> None:

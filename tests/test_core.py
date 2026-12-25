@@ -155,7 +155,7 @@ class ConfigIdentityTests(unittest.TestCase):
         self.assertEqual(local.local_user, "alice")
         self.assertEqual(local.llm_headers, {"X-Title": "q2dash-chat"})
         self.assertEqual(local.data_sources["local"].auth, "env")
-        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.2.0\n")
+        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.3.1\n")
         with self.assertRaises(ConfigError):
             make_config({"Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
                          "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_LLM_BASE_URL": "https://llm/v1",
@@ -320,7 +320,7 @@ class DatabricksStoreTests(unittest.TestCase):
         volumes = FakeVolumes()
         store = DatabricksStore(config, sql, volumes)
         store.ensure_ready()
-        self.assertEqual(len(sql.executed), 2)
+        self.assertEqual(len(sql.executed), 3)
         self.assertTrue(sql.executed[0][0].startswith("CREATE TABLE IF NOT EXISTS"))
         missing = DatabricksStore(config, sql, FakeVolumes(accessible=False))
         with self.assertRaises(AuthError):

@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping
 from . import suggestions as suggestions_mod
 from .livepreview import render_live_preview_document
 from .models import Dashboard
-from .service import ChatService
+from .service import ASSET_MAX_BYTES, ChatService
 from .sources import source_dialect
 from .welcome import build_welcome
 
@@ -30,8 +30,11 @@ SUGGEST_IDEAS_INSTRUCTION = (
     "or its pinned tables; use only read-only tools. Review the current dashboard with q2dash_get_dashboard, "
     "inspect catalog tables/columns and profile data as needed, then reply in chat with 3 to 5 concrete, "
     "prioritized suggestions to improve it. Cover the most relevant gaps across data/models/metrics/KPIs, "
-    "chart choices, layout and text, interactions/filters, and validation. Refer to real component, title "
-    "and table names you see, and present the result clearly as suggestions, not as changes."
+    "chart choices, layout and text, interactions/filters, and validation. Also look for clear opportunities "
+    "for gauges (KPI with target/thresholds), funnels (ordered stage metrics), pivots (row/column cross-tab with "
+    "totals), images with active areas (an uploaded asset or URL), and action buttons (reset selections/params, "
+    "set_param toggle for multi-select inputs, switch_tab). Refer to real component, title and table names you "
+    "see, and present the result clearly as suggestions, not as changes."
 )
 
 
@@ -79,6 +82,31 @@ def _tab_ids(inspect: Mapping[str, Any]) -> list[str]:
     return [str(tab.get("id")) for tab in tabs if isinstance(tab, dict) and tab.get("id") is not None]
 
 
+def _infer_component_kind(item: Mapping[str, Any]) -> str | None:
+    """Recover a new-component kind when a q2dash view reports `other`."""
+    config = item.get("config")
+    if not isinstance(config, dict):
+        return None
+    if "stages" in config:
+        return "funnel"
+    if "thresholds" in config or ("metric" in config and any(k in config for k in ("min", "max", "target"))):
+        return "gauge"
+    if "rows" in config and "columns" in config and "values" in config:
+        return "pivot"
+    if "src" in config and "alt" in config:
+        return "image"
+    if "action" in config and ("label" in config or "style" in config):
+        return "button"
+    return None
+
+
+def _normalize_component_kind(item: dict[str, Any]) -> None:
+    if item.get("kind") in (None, "", "other"):
+        inferred = _infer_component_kind(item)
+        if inferred:
+            item["kind"] = inferred
+
+
 def _items(inspect: Mapping[str, Any]) -> list[dict[str, Any]]:
     view = inspect.get("dashboard") or {}
     return [item for item in (view.get("items") or []) if isinstance(item, dict)]
@@ -105,7 +133,13 @@ def _tab_of_item(inspect: Mapping[str, Any], path: str) -> str | None:
 
 
 def _item_label(item: Mapping[str, Any]) -> str:
-    return str(item.get("title") or item.get("id") or item.get("path") or "component")
+    return str(
+        item.get("title")
+        or item.get("label")
+        or item.get("id")
+        or item.get("path")
+        or "component"
+    )
 
 
 def _kind_label(kind: str) -> str:
@@ -113,6 +147,11 @@ def _kind_label(kind: str) -> str:
         "plot": "plot",
         "table": "table",
         "kpi": "KPI",
+        "gauge": "gauge",
+        "funnel": "funnel",
+        "pivot": "pivot",
+        "image": "image",
+        "button": "button",
         "markdown": "markdown card",
         "input": "input",
     }.get(kind, kind)
@@ -130,8 +169,14 @@ def _structural_fingerprint(inspect: Mapping[str, Any]) -> str:
                         "path": item.get("path"),
                         "kind": item.get("kind"),
                         "id": item.get("id"),
+                        "title": item.get("title"),
+                        "label": item.get("label"),
                         "query": item.get("query"),
                         "metric": item.get("metric"),
+                        "model": item.get("model"),
+                        "areas_model": item.get("areas_model"),
+                        "attrs": item.get("attrs"),
+                        "config": item.get("config"),
                         "placement": item.get("placement"),
                     }
                     for item in (tab.get("items") or [])
@@ -247,6 +292,10 @@ class EditorSession:
         self.last_created_selection: dict[str, Any] | None = None
         self.welcome_cache: dict[str, Any] | None = None
         self.welcome_key: tuple[Any, ...] | None = None
+        self.pending_upload: dict[str, Any] | None = None
+        self.intent_asset_path: str | None = None
+        self.intent_asset_new = False
+        self._assets_cache: list[dict[str, Any]] | None = None
 
     # ------------------------------------------------------------------
     # Dashboard loading / syncing
@@ -261,6 +310,8 @@ class EditorSession:
             self.open_dashboard(dashboards[0].id)
 
     def open_dashboard(self, dashboard_id: str | None) -> None:
+        self._discard_intent_asset_if_unused()
+        self.pending_upload = None
         self._cancel_persist()
         if not dashboard_id:
             self.dashboard = None
@@ -278,6 +329,7 @@ class EditorSession:
             self.last_suggest_fp = ""
             self.welcome_cache = None
             self.welcome_key = None
+            self._assets_cache = None
             return
         dashboard = self.service.get_dashboard(dashboard_id, self.user)
         self.dashboard = dashboard
@@ -300,6 +352,7 @@ class EditorSession:
         self.last_created_selection = None
         self.welcome_cache = None
         self.welcome_key = None
+        self._assets_cache = None
         self.list_dashboards()
 
     def _sync_from_store(self) -> None:
@@ -322,14 +375,24 @@ class EditorSession:
 
     def _inspect(self, qmd: str) -> dict[str, Any]:
         try:
-            info = self.service.bridge.inspect(qmd, self.service.work_base())
+            info = self.service.bridge.inspect(qmd, self.service.work_base(self.dashboard))
         except Exception as exc:
             return {"ok": False, "parse_ok": False, "parse_error": str(exc), "dashboard": {"tabs": [], "items": []}, "raw_dashboard": {}, "diagnostics": []}
         if not isinstance(info, dict):
             return {"ok": False, "parse_ok": False, "parse_error": "inspect failed", "dashboard": {"tabs": [], "items": []}, "raw_dashboard": {}, "diagnostics": []}
-        info.setdefault("dashboard", {"tabs": [], "items": []})
-        info.setdefault("raw_dashboard", {})
+        if not isinstance(info.get("dashboard"), dict):
+            info["dashboard"] = {"tabs": [], "items": []}
+        if not isinstance(info.get("raw_dashboard"), dict):
+            info["raw_dashboard"] = {}
         info.setdefault("diagnostics", [])
+        for tab in info["dashboard"].get("tabs") or []:
+            if isinstance(tab, dict):
+                for item in tab.get("items") or []:
+                    if isinstance(item, dict):
+                        _normalize_component_kind(item)
+        for item in info["dashboard"].get("items") or []:
+            if isinstance(item, dict):
+                _normalize_component_kind(item)
         return info
 
     # ------------------------------------------------------------------
@@ -486,7 +549,7 @@ class EditorSession:
         auto_suggest: bool = True,
     ) -> bool:
         self._check_base(base_revision)
-        result = self.service.bridge.apply_operation(self.qmd, self.service.work_base(), dict(op))
+        result = self.service.bridge.apply_operation(self.qmd, self.service.work_base(self.dashboard), dict(op))
         if not isinstance(result, dict) or not result.get("ok"):
             raise EditorError(str((result or {}).get("error") or "operation failed"))
         text = str(result.get("text") or "")
@@ -590,12 +653,182 @@ class EditorSession:
         else:
             self.active_tab = "main"
 
+    # ------------------------------------------------------------------
+    # Image uploads / dashboard assets
+    # ------------------------------------------------------------------
+    def _asset_list(self) -> list[dict[str, Any]]:
+        if self.dashboard is None:
+            return []
+        if self._assets_cache is not None:
+            return self._assets_cache
+        try:
+            assets = self.service.list_assets(self.dashboard.id, self.user)
+        except Exception:
+            assets = []
+        self._assets_cache = [
+            {
+                "id": asset.id,
+                "relative_path": asset.relative_path,
+                "original_name": asset.original_name,
+                "content_type": asset.content_type,
+                "size_bytes": asset.size_bytes,
+                "created_at": asset.created_at,
+            }
+            for asset in assets
+        ]
+        return self._assets_cache
+
+    def _discard_intent_asset_if_unused(self) -> None:
+        relative_path = self.intent_asset_path
+        created = self.intent_asset_new
+        self.intent_asset_path = None
+        self.intent_asset_new = False
+        if not relative_path or not created or self.dashboard is None:
+            return
+        if relative_path in self.qmd:
+            return
+        asset = next(
+            (
+                item
+                for item in self.service.list_assets(self.dashboard.id, self.user)
+                if item.relative_path == relative_path
+            ),
+            None,
+        )
+        if asset is not None:
+            try:
+                self.service.delete_uploaded_asset(self.dashboard, asset)
+                self._assets_cache = None
+            except Exception:
+                pass
+
+    def _upload_target(self) -> tuple[str, str | None]:
+        if self.dashboard is None:
+            raise EditorError("Create or select a dashboard first.")
+        sel = self.selection or {}
+        if sel.get("type") == "intent" and sel.get("kind") == "image":
+            return "create", None
+        if sel.get("type") == "component" and sel.get("kind") == "image":
+            item = self._find_item(path=sel.get("path"), item_id=sel.get("id"))
+            if item is None:
+                raise EditorError("Image component not found.")
+            return "replace", str(item.get("path"))
+        raise EditorError("Open an Image creation intent or select an image component first.")
+
+    def begin_image_upload(self) -> dict[str, Any]:
+        """Validate the current upload target before the browser file picker opens."""
+        mode, path = self._upload_target()
+        self.pending_upload = {
+            "mode": mode,
+            "path": path,
+            "base_revision": self.revision,
+        }
+        return {"mode": mode, "path": path}
+
+    def _update_image_src(self, path: str, src: str, base_revision: str | None) -> None:
+        item = self._find_item(path=path)
+        if item is None or item.get("kind") != "image":
+            raise EditorError("Image component not found.")
+        self.commit_operation(
+            {"op": "update_item", "path": item.get("path"), "src": src},
+            base_revision,
+            source="operation",
+        )
+        updated = self._find_item(path=item.get("path"), item_id=item.get("id"))
+        if updated is not None:
+            self.selection = {
+                "type": "component",
+                "path": updated.get("path"),
+                "id": updated.get("id"),
+                "kind": "image",
+            }
+
+    def choose_image_asset(
+        self, relative_path: str, base_revision: str | None = None
+    ) -> None:
+        mode, path = self._upload_target()
+        assets = self.service.list_assets(self.dashboard.id, self.user) if self.dashboard else []
+        asset = next((item for item in assets if item.relative_path == relative_path), None)
+        if asset is None:
+            raise EditorError("That uploaded image is no longer available.")
+        if mode == "replace":
+            self._update_image_src(str(path), asset.relative_path, base_revision)
+            return
+        self._discard_intent_asset_if_unused()
+        self.intent_asset_path = asset.relative_path
+        self.intent_asset_new = False
+        self.selection = {"type": "intent", "kind": "image", "asset": asset.relative_path}
+
+    def handle_image_upload(self, files: Any) -> dict[str, Any] | None:
+        """Process a native Shiny file input value for a pending image upload."""
+        pending = self.pending_upload
+        self.pending_upload = None
+        if isinstance(files, dict):
+            files = [files]
+        if not isinstance(files, (list, tuple)) or not files:
+            return None
+        if self.dashboard is None:
+            raise EditorError("Create or select a dashboard first.")
+        if not pending:
+            # File input opens directly from the current Image intent/selection.
+            mode, path = self._upload_target()
+            pending = {"mode": mode, "path": path, "base_revision": self.revision}
+        entry = files[0] if isinstance(files[0], dict) else {}
+        name = str(entry.get("name") or "image.png")
+        datapath = entry.get("datapath") or entry.get("path")
+        if not datapath:
+            raise EditorError("Uploaded image file is missing on the server.")
+        file_path = Path(str(datapath))
+        if not file_path.is_file():
+            raise EditorError("Uploaded image file is missing on the server.")
+        if file_path.stat().st_size > ASSET_MAX_BYTES:
+            raise EditorError("image is larger than the 10 MB upload limit")
+        data = file_path.read_bytes()
+        asset, created = self.service.save_uploaded_image(
+            self.dashboard,
+            self.user,
+            name,
+            data,
+            str(entry.get("type") or ""),
+        )
+        self._assets_cache = None
+        if pending.get("mode") == "replace":
+            try:
+                self._update_image_src(
+                    str(pending.get("path") or ""),
+                    asset.relative_path,
+                    pending.get("base_revision"),
+                )
+            except Exception:
+                if created:
+                    self.service.delete_uploaded_asset(self.dashboard, asset)
+                raise
+            self.status = f"Image updated: {asset.original_name}"
+            return {"ok": True, "action": "image_upload", "status": self.status, "asset": asset.relative_path}
+        # Creation intent: attach the asset to the current intent context.
+        if not (
+            self.selection
+            and self.selection.get("type") == "intent"
+            and self.selection.get("kind") == "image"
+        ):
+            if created:
+                self.service.delete_uploaded_asset(self.dashboard, asset)
+            raise EditorError("The Image creation intent was cancelled before the upload finished.")
+        self._discard_intent_asset_if_unused()
+        self.intent_asset_path = asset.relative_path
+        self.intent_asset_new = created
+        self.selection = {"type": "intent", "kind": "image", "asset": asset.relative_path}
+        self.status = f"Image uploaded: {asset.original_name}"
+        return {"ok": True, "action": "image_upload", "status": self.status, "asset": asset.relative_path}
+
     def select_component(self, *, path: str | None = None, item_id: str | None = None) -> dict[str, Any]:
         if self.dashboard is None:
             raise EditorError("Create or select a dashboard first.")
         item = self._find_item(path=path, item_id=item_id)
         if item is None:
             raise EditorError("Component not found in the current draft.")
+        self._discard_intent_asset_if_unused()
+        self.pending_upload = None
         tab = _tab_of_item(self.inspect, str(item.get("path") or ""))
         if tab:
             self.active_tab = tab
@@ -607,6 +840,8 @@ class EditorSession:
             raise EditorError("Create or select a dashboard first.")
         if name not in _param_names(self.inspect):
             raise EditorError(f"Input {name!r} was not found in the current draft.")
+        self._discard_intent_asset_if_unused()
+        self.pending_upload = None
         self.selection = {"type": "input", "name": name}
         return self.state()
 
@@ -622,17 +857,33 @@ class EditorSession:
 
     def clear_selection(self) -> None:
         self.selection = None
+        self.pending_upload = None
+        self._discard_intent_asset_if_unused()
 
     def start_intent(self, kind: str) -> None:
         if self.dashboard is None:
             raise EditorError("Create or select a dashboard first.")
-        if kind not in ("plot", "table", "kpi", "input"):
+        if kind not in (
+            "plot",
+            "table",
+            "kpi",
+            "gauge",
+            "funnel",
+            "pivot",
+            "image",
+            "button",
+            "input",
+        ):
             raise EditorError(f"Unknown component kind {kind!r}.")
+        self._discard_intent_asset_if_unused()
+        self.pending_upload = None
         self.selection = {"type": "intent", "kind": kind}
 
     def cancel_intent(self) -> None:
         if self.selection and self.selection.get("type") == "intent":
             self.selection = None
+            self.pending_upload = None
+            self._discard_intent_asset_if_unused()
 
     def focus_prompt(self) -> str:
         """Build the bounded focused-editing context for the LLM."""
@@ -646,6 +897,7 @@ class EditorSession:
                 if (self.inspect.get("dashboard") or {}).get("explicit_tabs")
                 else ""
             )
+            asset_note = ""
             if kind in ("plot", "table"):
                 detail = (
                     "For a plot/table, reuse an existing model when it fits or create a new one with `upsert_model`, "
@@ -657,6 +909,49 @@ class EditorSession:
                     "For a KPI, reuse an existing metric when it fits or create/update a model and metric with "
                     "`upsert_model`/`upsert_metric`, then add a `.kpi` card with `add_item` referring to that metric. "
                     "Name the metric/model you created or reused in your reply."
+                )
+            elif kind == "gauge":
+                detail = (
+                    "For a gauge, reuse an existing metric when it fits or create/update a model and metric with "
+                    "`upsert_model`/`upsert_metric`, then add a `.gauge` with `add_item` kind `gauge` (opening attrs "
+                    "`metric`, optional `min`/`max`/`target`; YAML body `thresholds: [{to, color}]` using colors "
+                    "`ok`/`warning`/`danger`/`accent`/`neutral`). Name the metric/model you created or reused."
+                )
+            elif kind == "funnel":
+                detail = (
+                    "For a funnel, reuse or create a model and ordered metrics with `upsert_model`/`upsert_metric`, "
+                    "then add a `.funnel` with `add_item` kind `funnel` and YAML `stages: [{metric, label, value}]` "
+                    "in display order; optionally set `selection_dimension` and declare a click selection with "
+                    "`upsert_selection`. Never sort stages by value unless asked."
+                )
+            elif kind == "pivot":
+                detail = (
+                    "For a pivot, reuse or create a model with `upsert_model`, ensure the needed dimensions exist and "
+                    "add a `.pivot` with `add_item` kind `pivot`: `model`, `rows` (>=1), `columns` (exactly one), "
+                    "`values` entries `{column, agg: sum|avg|count|min|max|concat, label, format}` plus optional "
+                    "`totals: none|rows|columns|both`, `subtotals`, `page_size`. Use `count` with `column: \"*\"` for row counts."
+                )
+            elif kind == "image":
+                asset = sel.get("asset")
+                if isinstance(asset, str) and asset:
+                    asset_note = (
+                        f" The user uploaded an image available at `src=\"{asset}\"`; use that relative path as the "
+                        "`.image` `src` and choose a concise `alt` (and optional title/caption) from the request."
+                    )
+                detail = (
+                    "For an image, add a `.image` with `add_item` kind `image`: required `src` (an uploaded path "
+                    "relative to the dashboard like `assets/<file>`, or an `http(s)://` URL; never invent a local "
+                    "file) and non-empty `alt`, optional `title`/`caption`/`fit` (`contain` or `cover`), and optional "
+                    "static `areas` (rect/circle/poly with label plus selection+values or action) or `areas_model`."
+                    + asset_note
+                )
+            elif kind == "button":
+                detail = (
+                    "For a button, add a `.button` with `add_item` kind `button`: required `label`, optional `style` "
+                    "(`secondary`/`primary`/`danger`) and one declarative `action` mapping using only "
+                    "`reset_selections`, `reset_params`, `set_param` (name/value/mode replace|add|remove|toggle; "
+                    "add/remove/toggle only for multi_select), `switch_tab` (existing tab) or `open_url` "
+                    "(`https://`/`http://`/`mailto:`). Create referenced params/tabs first when needed."
                 )
             else:
                 detail = (
@@ -703,6 +998,141 @@ class EditorSession:
                         model_names = [model_name]
                 if metric_name:
                     related["kpi_metric"] = metric_name
+            elif kind == "gauge":
+                config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                metric_name = item.get("metric") or config.get("metric")
+                metric = metrics.get(metric_name) if metric_name else None
+                if metric is not None:
+                    related["metrics"] = {metric_name: metric}
+                    model_name = metric.get("model")
+                    if model_name and model_name in models:
+                        related["models"] = {model_name: models[model_name]}
+                        model_names = [model_name]
+                if metric_name:
+                    related["gauge_metric"] = metric_name
+                if config:
+                    related["gauge"] = {
+                        "min": config.get("min"),
+                        "max": config.get("max"),
+                        "target": config.get("target"),
+                        "thresholds": config.get("thresholds") or [],
+                    }
+            elif kind == "funnel":
+                config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                stages = config.get("stages") or []
+                stage_metrics: dict[str, Any] = {}
+                for stage in stages:
+                    metric_name = stage.get("metric") if isinstance(stage, dict) else None
+                    if metric_name and metric_name in metrics:
+                        stage_metrics[metric_name] = metrics[metric_name]
+                        model_name = metrics[metric_name].get("model") if isinstance(metrics[metric_name], dict) else None
+                        if model_name and model_name in models and model_name not in model_names:
+                            model_names.append(model_name)
+                if stage_metrics:
+                    related["metrics"] = stage_metrics
+                if config:
+                    related["funnel"] = {
+                        "stages": stages,
+                        "selection_dimension": config.get("selection_dimension") or item.get("attrs", {}).get("selection_dimension"),
+                    }
+            elif kind == "pivot":
+                config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                model_name = item.get("model") or config.get("model")
+                if model_name and model_name in models:
+                    related["models"] = {model_name: models[model_name]}
+                    model_names = [model_name]
+                dimensions = view.get("dimensions") or {}
+                names: list[str] = []
+                for name in list(config.get("rows") or []) + list(config.get("columns") or []):
+                    if isinstance(name, str) and name not in names:
+                        names.append(name)
+                for value in config.get("values") or []:
+                    if isinstance(value, dict):
+                        column = value.get("column")
+                        if column == "*":
+                            continue
+                        if isinstance(column, str) and column not in names:
+                            names.append(column)
+                related["dimensions"] = {name: dimensions[name] for name in names if name in dimensions}
+                if config:
+                    related["pivot"] = {
+                        "model": model_name,
+                        "rows": config.get("rows") or [],
+                        "columns": config.get("columns") or [],
+                        "totals": config.get("totals", "none"),
+                        "subtotals": bool(config.get("subtotals", False)),
+                        "page_size": config.get("page_size"),
+                        "values": [
+                            {
+                                key: value.get(key)
+                                for key in ("column", "agg", "label", "format", "separator", "distinct", "order")
+                                if isinstance(value, dict) and value.get(key) is not None
+                            }
+                            for value in (config.get("values") or [])
+                        ],
+                    }
+            elif kind == "image":
+                config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                model_name = item.get("areas_model") or config.get("areas_model")
+                if model_name and model_name in models:
+                    related["models"] = {model_name: models[model_name]}
+                    model_names = [model_name]
+                areas = config.get("areas") or []
+                action_params: list[str] = []
+                related["image"] = {
+                    "src": config.get("src"),
+                    "alt": config.get("alt"),
+                    "fit": config.get("fit", "contain"),
+                    "areas_model": model_name,
+                    "area_shape": config.get("area_shape", "rect"),
+                    "areas": [
+                        {
+                            key: area.get(key)
+                            for key in ("shape", "label", "selection", "values", "action")
+                            if isinstance(area, dict) and area.get(key) is not None
+                        }
+                        for area in areas
+                        if isinstance(area, dict)
+                    ],
+                }
+                for area in areas:
+                    if not isinstance(area, dict):
+                        continue
+                    action = area.get("action")
+                    if isinstance(action, dict) and action.get("type") == "set_param":
+                        name = action.get("name")
+                        if isinstance(name, str) and name not in action_params:
+                            action_params.append(name)
+                param_names = list(dict.fromkeys(param_names + action_params))
+            elif kind == "button":
+                config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                action = config.get("action") if isinstance(config.get("action"), dict) else {}
+                related["button"] = {
+                    "label": config.get("label") or item.get("label"),
+                    "style": config.get("style", "secondary"),
+                    "action": action,
+                }
+                action_type = action.get("type")
+                if action_type == "set_param":
+                    name = action.get("name")
+                    if isinstance(name, str):
+                        param_names.append(name)
+                        if name in params:
+                            related["params"] = {name: params[name]}
+                elif action_type == "switch_tab":
+                    tab_id = action.get("tab")
+                    for tab in view.get("tabs") or []:
+                        if isinstance(tab, dict) and tab.get("id") == tab_id:
+                            related["tab"] = {"id": tab.get("id"), "title": tab.get("title")}
+                            break
+            emitted = {
+                name: definition
+                for name, definition in selections.items()
+                if isinstance(definition, dict) and definition.get("from") == sel.get("id")
+            }
+            if emitted:
+                existing_selections = related.get("selections") or {}
+                related["selections"] = {**emitted, **existing_selections}
             if model_names:
                 related["models"] = {name: models[name] for name in model_names if name in models}
                 filters: list[str] = []
@@ -817,7 +1247,7 @@ class EditorSession:
             generated = self.suggestion_generator(
                 self.service.bridge,
                 self.qmd,
-                self.service.work_base(),
+                self.service.work_base(self.dashboard),
                 self.inspect,
                 base_revision=self.revision,
             )
@@ -835,7 +1265,7 @@ class EditorSession:
         text = self.qmd
         for op in item.get("ops") or []:
             try:
-                result = self.service.bridge.apply_operation(text, self.service.work_base(), op)
+                result = self.service.bridge.apply_operation(text, self.service.work_base(self.dashboard), op)
             except Exception as exc:
                 raise EditorError(f"Could not apply suggestion: {exc}") from exc
             if not isinstance(result, dict) or not result.get("ok"):
@@ -849,7 +1279,10 @@ class EditorSession:
         # rest of the batch stays applicable with fresh operations (and the
         # applied suggestion is not proposed again because its filter/selection
         # now already exists).
+        previous_count = len(self.suggestions)
         self._generate_suggestions(force=True)
+        if len(self.suggestions) >= previous_count:
+            self.suggestions = self.suggestions[: max(0, previous_count - 1)]
         self.last_suggest_fp = _structural_fingerprint(self.inspect)
         return "Suggestion applied"
 
@@ -920,17 +1353,17 @@ class EditorSession:
         item = self._find_item(path=str(path), item_id=self.selection.get("id"))
         if item is None:
             raise EditorError("Component not found.")
+        self._discard_intent_asset_if_unused()
         kind = str(item.get("kind"))
         new_id = self._unique_component_id(item.get("id"), kind)
         title = f"{_item_label(item)} copy"
-        tab_id = _tab_of_item(self.inspect, str(item.get("path") or "")) or self.active_tab
-        op: dict[str, Any] = {"op": "add_item", "kind": kind, "id": new_id, "title": title}
-        if kind == "markdown":
-            op["markdown"] = item.get("markdown") or ""
-        elif kind in ("plot", "table"):
-            op["query"] = item.get("query") or ""
-        elif kind == "kpi":
-            op["metric"] = item.get("metric") or ""
+        op: dict[str, Any] = {
+            "op": "clone_item",
+            "path": item.get("path"),
+            "title": title,
+        }
+        if kind != "markdown":
+            op["id"] = new_id
         placement = item.get("placement")
         if isinstance(placement, dict):
             w = int(placement.get("w") or 1)
@@ -941,11 +1374,9 @@ class EditorSession:
                 col = 1
                 row += h
             op.update({"col": col, "row": row, "w": w, "h": h})
-        if (self.inspect.get("dashboard") or {}).get("explicit_tabs"):
-            op["tab_id"] = tab_id
         before_paths = {str(i.get("path")) for i in _items(self.inspect)}
         self.commit_operation(op, None, source="operation")
-        new_item = self._find_item(item_id=new_id)
+        new_item = None if kind == "markdown" else self._find_item(item_id=new_id)
         if new_item is None:
             candidates = [
                 candidate for candidate in _items(self.inspect)
@@ -1086,6 +1517,7 @@ class EditorSession:
                 tab = _tab_of_item(self.inspect, str(chosen.get("path") or ""))
                 if tab:
                     self.active_tab = tab
+                self._discard_intent_asset_if_unused()
             return
         self._revalidate_selection()
 
@@ -1260,6 +1692,8 @@ class EditorSession:
         self.service.clear_messages(self.dashboard.id, self.user)
         self.messages = []
         self.selection = None
+        self.pending_upload = None
+        self._discard_intent_asset_if_unused()
         self.suggestions = []
         self.last_created_selection = None
         self.status = "New conversation started"
@@ -1469,6 +1903,10 @@ class EditorSession:
             "diagnostics": self.inspect.get("diagnostics") or [],
             "parse_ok": bool(self.inspect.get("parse_ok")),
             "selection": enriched_selection,
+            "assets": self._asset_list(),
+            "upload_accept": ",".join(
+                [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
+            ),
             "active_tab": self.active_tab,
             "mode": self.mode,
             "preview_mode": self.preview_mode,
@@ -1530,6 +1968,15 @@ class EditorSession:
             if action == "start_intent":
                 self.start_intent(str(payload.get("kind") or ""))
                 return {"ok": True, "action": action}
+            if action == "begin_image_upload":
+                info = self.begin_image_upload()
+                return {"ok": True, "action": action, **info}
+            if action == "choose_image_asset":
+                if self._flush_pending(payload, action_label="choose an image"):
+                    base = self.revision
+                self.choose_image_asset(str(payload.get("relative_path") or ""), base)
+                self.status = "Image selected"
+                return {"ok": True, "action": action, "status": self.status}
             if action == "cancel_intent":
                 self.cancel_intent()
                 return {"ok": True, "action": action}

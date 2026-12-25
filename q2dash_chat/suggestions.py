@@ -71,15 +71,40 @@ def suggest_interactions(
     models = view.get("models") or {}
     selections = view.get("selections") or {}
 
+    suggestions: list[dict[str, Any]] = []
+
+    def validate_ops(ops: list[dict[str, Any]]) -> tuple[bool, str, dict[str, Any]]:
+        text = qmd
+        for op in ops:
+            try:
+                result = bridge.apply_operation(text, base_dir, op)
+            except Exception:
+                return False, text, {}
+            if not isinstance(result, dict) or not result.get("ok"):
+                return False, text, {}
+            text = str(result.get("text", ""))
+        try:
+            info = bridge.inspect(text, base_dir)
+        except Exception:
+            return False, text, {}
+        return bool(info.get("parse_ok") and info.get("valid", False)), text, info
+
+    def unique_component_id(base: str) -> str:
+        existing = {str(item.get("id")) for item in items if item.get("id")}
+        existing.update(str(value) for value in (view.get("component_ids") or []))
+        root = _slug(base)
+        candidate = root
+        index = 2
+        while candidate in existing:
+            candidate = f"{root}_{index}"
+            index += 1
+        return candidate
+
     sources = [
         item
         for item in items
         if item.get("kind") in ("plot", "table") and item.get("id") and item.get("query")
     ]
-    if not sources:
-        return []
-
-    suggestions: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str, str]] = set()
 
     # Input -> model suggestions: connect a simple parameter to a model that
@@ -152,7 +177,7 @@ def suggest_interactions(
             )
 
     if len(sources) < 2:
-        return suggestions
+        sources = []
     for src in sources:
         src_dims = _query_dimensions(src, declared)
         if not src_dims:
@@ -259,4 +284,209 @@ def suggest_interactions(
                 seen_keys.add(key)
                 if len(suggestions) >= max_suggestions:
                     return suggestions
+
+    # New-component selection sources -> model filter_by suggestions.
+    def model_has_dimension(model: dict[str, Any], dim: str) -> bool:
+        sql = str(model.get("sql") or "")
+        if not sql.strip():
+            return False
+        if re.search(rf"\b{re.escape(dim)}\b", sql, re.IGNORECASE):
+            return True
+        declared = dimensions.get(dim)
+        if isinstance(declared, dict):
+            expr = str(declared.get("from") or "").strip()
+            if expr and expr.lower() in sql.lower():
+                return True
+        return False
+
+    new_sources = [
+        item
+        for item in items
+        if item.get("kind") in ("funnel", "pivot", "image") and item.get("id")
+    ]
+    for src in new_sources:
+        if len(suggestions) >= max_suggestions:
+            return suggestions
+        src_id = str(src["id"])
+        emitted = [
+            (name, definition)
+            for name, definition in selections.items()
+            if isinstance(definition, dict) and str(definition.get("from") or "") == src_id
+        ]
+        if not emitted:
+            continue
+        config = src.get("config") if isinstance(src.get("config"), dict) else {}
+        areas_model = config.get("areas_model") or src.get("areas_model")
+        for sel_name, definition in emitted:
+            dims = [str(d) for d in (definition.get("dimensions") or [])]
+            if not dims:
+                continue
+            for model_name, model in models.items():
+                if len(suggestions) >= max_suggestions:
+                    return suggestions
+                if not isinstance(model, dict):
+                    continue
+                if src.get("kind") == "image" and model_name == areas_model:
+                    continue
+                if not all(model_has_dimension(model, dim) for dim in dims):
+                    continue
+                existing_filters = [str(x) for x in (model.get("filter_by") or [])]
+                if sel_name in existing_filters:
+                    continue
+                key = (src_id, str(model_name), "filter", sel_name)
+                if key in seen_keys:
+                    continue
+                new_model: dict[str, Any] = {
+                    "sql": str(model.get("sql") or ""),
+                    "filter_by": existing_filters + [sel_name],
+                }
+                if model.get("execution") is not None:
+                    new_model["execution"] = model.get("execution")
+                ops = [{"op": "upsert_model", "name": model_name, "model": new_model}]
+                valid, _text, _info = validate_ops(ops)
+                if not valid:
+                    continue
+                suggestions.append(
+                    {
+                        "id": f"suggest-{len(suggestions) + 1}-{_slug(src_id)}-{_slug(str(model_name))}",
+                        "title": f"Filter {model_name} from {_label(src)}",
+                        "summary": f"Use selection {sel_name} from {_label(src)} to filter model {model_name} by {', '.join(dims)}.",
+                        "details": [
+                            f"Selection {sel_name}: from {src_id}, dimensions {', '.join(dims)}.",
+                            f"Model {model_name}: add filter_by {sel_name} (SQL unchanged).",
+                        ],
+                        "ops": ops,
+                        "base_revision": base_revision,
+                    }
+                )
+                seen_keys.add(key)
+
+    # Button action suggestions for existing parameters/selections/tabs.
+    def collect_actions() -> list[dict[str, Any]]:
+        actions: list[dict[str, Any]] = []
+        for item in items:
+            config = item.get("config") if isinstance(item.get("config"), dict) else {}
+            if item.get("kind") == "button" and isinstance(config.get("action"), dict):
+                actions.append(config["action"])
+            if item.get("kind") == "image":
+                for area in config.get("areas") or []:
+                    if isinstance(area, dict) and isinstance(area.get("action"), dict):
+                        actions.append(area["action"])
+        return actions
+
+    def add_button_suggestion(
+        *,
+        action: dict[str, Any],
+        label: str,
+        title: str,
+        summary: str,
+        detail: str,
+    ) -> None:
+        if len(suggestions) >= max_suggestions:
+            return
+        new_id = unique_component_id(f"button_{action.get('type')}_{action.get('name') or action.get('tab') or 'action'}")
+        add_op = {"op": "add_item", "kind": "button", "id": new_id, "title": label}
+        text = qmd
+        try:
+            added = bridge.apply_operation(text, base_dir, add_op)
+        except Exception:
+            return
+        if not isinstance(added, dict) or not added.get("ok"):
+            return
+        text = str(added.get("text") or "")
+        try:
+            info = bridge.inspect(text, base_dir)
+        except Exception:
+            return
+        new_item = next(
+            (
+                candidate
+                for candidate in ((info.get("dashboard") or {}).get("items") or [])
+                if isinstance(candidate, dict) and candidate.get("id") == new_id
+            ),
+            None,
+        )
+        if new_item is None:
+            return
+        update_op = {
+            "op": "update_item",
+            "path": new_item.get("path"),
+            "id": new_id,
+            "label": label,
+            "action": action,
+        }
+        ops = [add_op, update_op]
+        valid, _text, final_info = validate_ops(ops)
+        if not valid or not (final_info.get("dashboard") or {}):
+            return
+        suggestions.append(
+            {
+                "id": f"suggest-{len(suggestions) + 1}-button-{_slug(str(action.get('type') or 'action'))}",
+                "title": title,
+                "summary": summary,
+                "details": [detail, f"Adds a {label!r} button with the declarative action."],
+                "ops": ops,
+                "base_revision": base_revision,
+            }
+        )
+
+    actions = collect_actions()
+    action_types = {str(a.get("type") or "") for a in actions if isinstance(a, dict)}
+    if selections and "reset_selections" not in action_types:
+        add_button_suggestion(
+            action={"type": "reset_selections"},
+            label="Clear selections",
+            title="Add a button to clear selections",
+            summary="A button can call reset_selections so users can clear every active cross-filter at once.",
+            detail="Button action: reset_selections.",
+        )
+    if params and "reset_params" not in action_types:
+        add_button_suggestion(
+            action={"type": "reset_params"},
+            label="Reset filters",
+            title="Add a button to reset parameters",
+            summary="A button can call reset_params to restore every input parameter to its default.",
+            detail="Button action: reset_params.",
+        )
+    for param_name, param in params.items():
+        if len(suggestions) >= max_suggestions:
+            break
+        if not isinstance(param, dict) or param.get("type") != "multi_select":
+            continue
+        choices = param.get("choices") or []
+        if not choices:
+            continue
+        value = choices[0]
+        already = any(
+            a.get("type") == "set_param" and a.get("name") == param_name and a.get("mode") == "toggle"
+            for a in actions
+            if isinstance(a, dict)
+        )
+        if already:
+            continue
+        label = str(param.get("label") or param_name)
+        add_button_suggestion(
+            action={"type": "set_param", "name": param_name, "value": value, "mode": "toggle"},
+            label=f"Toggle {value}",
+            title=f"Add a toggle button for {label}",
+            summary=f"A button can toggle {value!r} in the multi-select parameter {param_name}.",
+            detail=f"Button action: set_param name={param_name}, value={value!r}, mode=toggle.",
+        )
+    if view.get("explicit_tabs"):
+        tabs = [tab for tab in (view.get("tabs") or []) if isinstance(tab, dict)]
+        if len(tabs) >= 2:
+            existing_switch = any(
+                a.get("type") == "switch_tab" for a in actions if isinstance(a, dict)
+            )
+            if not existing_switch:
+                target = tabs[1]
+                target_id = str(target.get("id") or "")
+                target_title = str(target.get("title") or target_id)
+                add_button_suggestion(
+                    action={"type": "switch_tab", "tab": target_id},
+                    label=f"Go to {target_title}",
+                    title="Add a button to switch tabs",
+                    summary=f"A button can switch directly to the {target_title!r} tab.",
+                    detail=f"Button action: switch_tab tab={target_id!r}.",
+                )
     return suggestions

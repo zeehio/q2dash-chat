@@ -760,13 +760,23 @@
     } else if (sel && sel.type === "input") {
       label = "Editing: input «" + (sel.label || sel.name) + "»";
     } else if (sel && sel.type === "intent") {
-      label = "Creating: " + (sel.kind === "kpi" ? "KPI" : sel.kind) + " — describe it in chat";
+      var intentLabel = "Creating: " + (sel.kind === "kpi" ? "KPI" : sel.kind);
+      if (sel.kind === "image" && sel.asset) {
+        intentLabel += " — " + String(sel.asset).split("/").pop();
+      } else {
+        intentLabel += " — describe it in chat";
+      }
+      label = intentLabel;
     }
     if (label) {
       chipText.textContent = label;
       show(chip, true);
     } else {
       show(chip, false);
+    }
+    var replaceImage = $("q2-replace-image");
+    if (replaceImage) {
+      show(replaceImage, Boolean(sel && sel.type === "component" && sel.kind === "image" && !inlineOpen));
     }
     if (sel && (sel.type === "component" || sel.type === "input") && !inlineOpen) {
       setText("q2-sel-label", label.replace(/^Editing: /, ""));
@@ -812,6 +822,57 @@
         if (!selTab.options.length) show(selTab.parentElement, false);
       }
     }
+    renderImagePanel();
+  }
+
+  function renderImagePanel() {
+    var panel = $("q2-image-panel");
+    if (!panel || !S) return;
+    var sel = S.selection;
+    var showPanel = Boolean(
+      sel && ((sel.type === "intent" && sel.kind === "image") || (sel.type === "component" && sel.kind === "image"))
+    );
+    if (!showPanel) { show(panel, false); return; }
+    show(panel, true);
+    var isIntent = sel.type === "intent";
+    setText("q2-image-panel-title", isIntent ? "Image for the new image component" : "Replace image");
+    setText(
+      "q2-image-panel-hint",
+      isIntent
+        ? "Upload an image or pick an uploaded asset; the assistant will use it as src."
+        : "Upload a new image or pick an uploaded asset to update this image's src."
+    );
+    setText("q2-image-upload", isIntent ? "Upload image…" : "Replace image…");
+    setText("q2-image-asset-path", sel.asset ? "Using " + sel.asset : "");
+    var list = $("q2-image-assets");
+    list.innerHTML = "";
+    var assets = Array.isArray(S.assets) ? S.assets : [];
+    if (!assets.length) {
+      var empty = el("div", "q2-muted", "No uploaded images yet.");
+      list.appendChild(empty);
+      return;
+    }
+    assets.forEach(function (asset) {
+      var btn = el("button", "q2-image-asset" + (sel.asset === asset.relative_path ? " selected" : ""), "");
+      btn.type = "button";
+      var name = el("span", "q2-image-asset-name", asset.original_name || asset.relative_path);
+      var meta = el("span", "q2-muted", formatAssetSize(asset.size_bytes));
+      btn.appendChild(name);
+      btn.appendChild(meta);
+      btn.title = asset.relative_path;
+      btn.addEventListener("click", function () {
+        if (!inlineGuard("choose an image")) return;
+        sendAction(actionWithPending({ action: "choose_image_asset", relative_path: asset.relative_path }), { busy: false });
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function formatAssetSize(bytes) {
+    var value = Number(bytes) || 0;
+    if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + " MB";
+    if (value >= 1024) return Math.round(value / 1024) + " KB";
+    return value + " B";
   }
 
   function appendCodeList(host, values) {
@@ -986,7 +1047,7 @@
       }
       if (action === "update_markdown") lastInlineAction = null;
     } else if (result) {
-      if (result.status && ["save", "publish", "export_bundle", "clone_selection", "delete_selection", "tab_add", "tab_rename", "tab_reorder", "tab_delete", "move_to_tab", "canvas_move", "update_markdown", "undo", "redo", "suggest", "suggest_ideas", "apply_suggestion", "dismiss_suggestion", "add_editor", "remove_editor", "create_dashboard", "delete_dashboard", "clear_chat"].indexOf(action) >= 0) {
+      if (result.status && ["save", "publish", "export_bundle", "clone_selection", "delete_selection", "tab_add", "tab_rename", "tab_reorder", "tab_delete", "move_to_tab", "canvas_move", "update_markdown", "undo", "redo", "suggest", "suggest_ideas", "apply_suggestion", "dismiss_suggestion", "add_editor", "remove_editor", "create_dashboard", "delete_dashboard", "clear_chat", "image_upload", "choose_image_asset"].indexOf(action) >= 0) {
         flash(result.status, false);
       }
       if (action === "update_markdown") {
@@ -1120,6 +1181,16 @@
     show($("q2-selection-bar"), false);
   }
 
+  function openImageFilePicker() {
+    if (!S || !S.selection) return;
+    if (!inlineGuard("upload an image")) return;
+    var host = $("q2-image-upload-host");
+    var input = host && host.querySelector("input[type=file]");
+    if (!input) { flash("Image upload control is unavailable.", true); return; }
+    try { input.value = ""; } catch (_) {}
+    input.click();
+  }
+
   function addFromMenu(kind) {
     closeMenus();
     if (kind === "markdown") {
@@ -1227,6 +1298,10 @@
     Array.prototype.forEach.call(document.querySelectorAll("[data-add-kind]"), function (btn) {
       btn.addEventListener("click", function () { addFromMenu(btn.getAttribute("data-add-kind")); });
     });
+    var imageUploadBtn = $("q2-image-upload");
+    if (imageUploadBtn) imageUploadBtn.addEventListener("click", openImageFilePicker);
+    var replaceImageBtn = $("q2-replace-image");
+    if (replaceImageBtn) replaceImageBtn.addEventListener("click", openImageFilePicker);
     document.addEventListener("click", function (ev) {
       var t = ev.target;
       if (!t || !t.closest) return;

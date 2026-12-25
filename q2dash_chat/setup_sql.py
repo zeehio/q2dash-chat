@@ -4,9 +4,10 @@ Usage:
     Q2DASH_CATALOG=... Q2DASH_SCHEMA=... Q2DASH_VOLUME=... \
       python -m q2dash_chat.setup_sql > setup.sql
 
-`Q2DASH_DASHBOARDS_TABLE` and `Q2DASH_CHAT_TABLE` are optional and default to
-`dashboards` and `chat_messages` inside the chosen schema. The app never
-assumes catalog, schema or volume names: all three are required.
+`Q2DASH_TABLE_PREFIX` is optional (default empty; e.g. `q2dash_`) and is
+prepended to `dashboards`, `chat_messages` and `dashboard_assets` inside the
+chosen schema. The app never assumes catalog, schema or volume names: all three
+are required.
 """
 from __future__ import annotations
 
@@ -30,12 +31,20 @@ def main() -> int:
     except Exception as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 2
+    prefix = get("Q2DASH_TABLE_PREFIX", "") or ""
+    try:
+        if prefix:
+            _ident("Q2DASH_TABLE_PREFIX", prefix)
+    except Exception as exc:
+        print("error: " + str(exc), file=sys.stderr)
+        return 2
     sql = render_setup_sql(
         catalog,
         schema,
         volume,
-        get("Q2DASH_DASHBOARDS_TABLE", "dashboards"),
-        get("Q2DASH_CHAT_TABLE", "chat_messages"),
+        f"{prefix}dashboards",
+        f"{prefix}chat_messages",
+        f"{prefix}dashboard_assets",
     )
     sys.stdout.write(sql)
     return 0
