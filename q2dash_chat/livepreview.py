@@ -94,6 +94,11 @@ html,body{margin:0;padding:0;background:#f4f6f8;color:#1f2933;font-family:system
 .content{min-width:0}
 .card,.bslib-card{background:#fff;border:1px solid #dbe2ea;border-radius:10px;padding:12px;margin-bottom:0;overflow:auto}
 .card h3{margin:0 0 8px;font-size:1rem}
+.button-card{padding:4px;overflow:hidden}
+.dash-button{display:inline-flex;align-items:center;justify-content:center;min-width:0;font:inherit;font-weight:600;line-height:1.2;text-align:center;border-radius:6px;padding:4px 12px;cursor:pointer;border:1px solid #c9d3dd;background:#fff;color:#1f2933}
+.dash-button-primary{background:#0067a5;border-color:#0067a5;color:#fff}
+.dash-button-danger{background:#b42318;border-color:#b42318;color:#fff}
+.dash-button:hover,.dash-button:focus-visible{filter:brightness(.97)}
 .kpi-value{font-size:1.8rem;font-weight:700}
 .dash-tabs .dash-tablist{display:flex;gap:4px;border-bottom:1px solid #dbe2ea;margin-bottom:12px}
 .dash-tab-button{border:1px solid transparent;background:transparent;padding:7px 12px;border-radius:8px 8px 0 0;cursor:pointer;font-weight:600;color:#445566}

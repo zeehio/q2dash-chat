@@ -17,6 +17,8 @@
     ".q2dash-edit-ghost{border:2px dashed #2563eb !important;background:rgba(37,99,235,.08) !important;border-radius:10px;pointer-events:none;z-index:10;min-height:48px;}",
     ".q2dash-edit-mode [data-param]{cursor:pointer !important;}",
     ".q2dash-edit-mode [data-dash-grid-item]{cursor:grab;}",
+    ".dash-grid > .grid-item > .button-card{padding:4px;overflow:hidden;}",
+    ".dash-button{display:inline-flex;align-items:center;justify-content:center;min-width:0;line-height:1.2;text-align:center;padding:4px 12px;}",
   ].join("\n");
 
   function post(payload) {

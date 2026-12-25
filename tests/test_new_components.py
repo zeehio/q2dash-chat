@@ -411,9 +411,16 @@ class TablePrefixTests(unittest.TestCase):
         self.assertIn('id="q2-image-panel"', EDITOR_HTML)
         self.assertIn('id="q2-image-upload"', EDITOR_HTML)
         from q2dash_chat.livepreview import _JS as LIVE_JS
+        from q2dash_chat.livepreview import _CSS as LIVE_CSS
         self.assertIn("[data-selection][data-values]", LIVE_JS)
         self.assertIn("[data-action]", LIVE_JS)
         self.assertIn("dispatchAction", LIVE_JS)
+        self.assertIn(".button-card{padding:4px;overflow:hidden}", LIVE_CSS)
+        self.assertIn(".dash-button{", LIVE_CSS)
+        from q2dash_chat.editor import _load_asset
+        bridge_js = _load_asset("canvas_bridge.js")
+        self.assertIn(".dash-grid > .grid-item > .button-card{padding:4px;overflow:hidden;}", bridge_js)
+        self.assertIn(".dash-button{display:inline-flex;", bridge_js)
 
     def test_sql_store_uses_prefixed_tables_and_assets(self):
         from sqlalchemy import inspect as sa_inspect, select
