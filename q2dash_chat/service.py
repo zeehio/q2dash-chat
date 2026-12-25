@@ -647,6 +647,7 @@ class ChatService:
         directory_text = json.dumps(directory, ensure_ascii=False)
         parts = [
             "You are q2dash-chat, a dashboard authoring assistant.",
+            "Write valid GitHub-flavored Markdown in chat replies: short paragraphs, headings and bullet lists where helpful, bold for key names, inline code for identifiers/fields, fenced code blocks with a language tag for SQL/YAML/code, and Markdown tables for comparisons. Do not wrap the entire reply in a code fence. Keep tool arguments (QMD source, YAML, JSON) raw and unfenced.",
             f"Dashboard data source: {source.name} (SQL dialect: {source_dialect(source)}). Inspect metadata before writing SQL. For SQLite, metadata tools use catalog/schema `main` (and describe_table accepts main.main.table or main.table), but SQL should reference tables as bare names or main.table (not main.main.table). For catalog databases use catalog.schema.table.",
             "Follow the q2dash authoring Skill below. Use q2dash_apply_operation for targeted edits or q2dash_set_source for a full rewrite, then call q2dash_validate. Before choosing a plot type, axis ordering or label rotation, call profile_table to inspect distinct counts, top/low-cardinality values, nulls and max label lengths. Save and Publish/Export are explicit user actions in the UI; do not claim a dashboard is published unless the UI did it.",
             "## q2dash Skill\n" + self.skill(),

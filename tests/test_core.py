@@ -432,6 +432,7 @@ class ServiceAgentTests(unittest.TestCase):
         first_call = self.llm.calls[0]
         system = first_call["messages"][0]["content"]
         self.assertIn("Q2DASH SKILL CONTENT", system)
+        self.assertIn("Write valid GitHub-flavored Markdown in chat replies", system)
         self.assertIn('"catalog": "analytics"', system)
         self.assertEqual(first_call["user"], "alice")
         self.assertEqual(first_call["app_name"], "q2dash-chat")
