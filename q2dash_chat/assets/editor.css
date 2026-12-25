@@ -106,6 +106,26 @@ body>div.container-fluid,.container-fluid{padding:0!important;margin:0!important
 .msg{padding:7px 10px;border-radius:9px;margin:5px 0;white-space:pre-wrap;line-height:1.42;font-size:13px;overflow-wrap:anywhere;}
 .msg.user{background:#e6f2fa;margin-left:12%;}
 .msg.assistant{background:#f4f6f8;margin-right:6%;}
+.msg.assistant.markdown{white-space:normal;}
+.msg.assistant.markdown .q2-md-body{display:block;margin-top:2px;}
+.msg.assistant.markdown .q2-md-body > :first-child{margin-top:0;}
+.msg.assistant.markdown .q2-md-body > :last-child{margin-bottom:0;}
+.msg.markdown p{margin:0 0 6px;}
+.msg.markdown h1,.msg.markdown h2,.msg.markdown h3,.msg.markdown h4{margin:8px 0 4px;line-height:1.25;}
+.msg.markdown h1{font-size:1.15rem;}
+.msg.markdown h2{font-size:1.05rem;}
+.msg.markdown h3,.msg.markdown h4{font-size:.95rem;}
+.msg.markdown ul,.msg.markdown ol{margin:4px 0 6px 18px;padding:0;}
+.msg.markdown li{margin:2px 0;}
+.msg.markdown code{font:11.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#e7eef5;border-radius:4px;padding:1px 4px;}
+.msg.markdown pre{background:#0f2740;color:#eef6fc;padding:7px 9px;border-radius:7px;overflow:auto;margin:6px 0;white-space:pre;}
+.msg.markdown pre code{background:transparent;color:inherit;padding:0;font-size:11.5px;}
+.msg.markdown blockquote{margin:6px 0;padding:2px 8px;border-left:3px solid #b9d3e6;color:#445566;}
+.msg.markdown table{border-collapse:collapse;margin:6px 0;font-size:12px;display:block;overflow:auto;}
+.msg.markdown th,.msg.markdown td{border:1px solid #dbe2ea;padding:3px 6px;text-align:left;}
+.msg.markdown th{background:#e8f1fb;}
+.msg.markdown hr{border:0;border-top:1px solid #dbe2ea;margin:8px 0;}
+.msg.markdown a{color:#1d4ed8;}
 .msg.tool{font:11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#5c6b7a;border-left:3px solid #b9d3e6;padding:3px 8px;background:transparent;max-height:130px;overflow:auto;}
 .msg.q2-welcome{background:#f7fbff;border:1px solid #d5e6f7;margin-right:0;white-space:normal;}
 .q2-welcome-greeting{margin-bottom:6px;line-height:1.45;}

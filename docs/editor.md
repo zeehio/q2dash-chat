@@ -55,7 +55,10 @@ undo and conflict handling. The domain vocabulary is in
     the complete Working Draft with visible line numbers.
 - **Right sidebar**
   - Chat header with **New conversation**.
-  - Chat transcript and tool traces.
+  - Chat transcript and tool traces. Assistant messages render Markdown
+    (headings, lists, tables, blockquotes, fenced/inline code, emphasis and
+    safe http/https/mailto/relative links) after escaping raw HTML; user
+    messages and tool traces stay plain text.
   - The active **Component Focus** chip or **Creation Intent** chip, with a
     clear button.
   - Chat composer, **Make suggestions** menu (**Ideas for the dashboard** /

@@ -354,6 +354,20 @@ class NewComponentEditorTests(unittest.TestCase):
         self.assertIn("COMPONENT_YAML_KEYS", (source / "entry.js").read_text(encoding="utf-8"))
 
 
+class MarkdownRenderingTests(unittest.TestCase):
+    def test_chat_assistant_markdown_renderer_is_wired(self):
+        assets = Path(__file__).resolve().parents[1] / "q2dash_chat" / "assets"
+        renderer = (assets / "markdown.js").read_text(encoding="utf-8")
+        editor = (assets / "editor.js").read_text(encoding="utf-8")
+        app_source = (Path(__file__).resolve().parents[1] / "q2dash_chat" / "app.py").read_text(encoding="utf-8")
+        self.assertIn("Q2DashMarkdown", renderer)
+        self.assertIn('"markdown.js", "editor.js"', app_source)
+        self.assertIn("window.Q2DashMarkdown.render", editor)
+        self.assertIn('role === "assistant" ? " markdown" : ""', editor)
+        css = (assets / "editor.css").read_text(encoding="utf-8")
+        self.assertIn(".msg.assistant.markdown{white-space:normal;}", css)
+
+
 class TablePrefixTests(unittest.TestCase):
     def test_table_prefix_replaces_per_table_env_vars(self):
         cfg = load_config(

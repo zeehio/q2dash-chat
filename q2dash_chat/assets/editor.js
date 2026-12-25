@@ -936,7 +936,16 @@
       } else {
         var role = m.role === "user" ? "user" : "assistant";
         var who = role === "user" ? (m.user || "you") : "assistant";
-        box.appendChild(el("div", "msg " + role, who + ": " + (m.content || "")));
+        var row = el("div", "msg " + role + (role === "assistant" ? " markdown" : ""));
+        row.appendChild(document.createTextNode(who + ": "));
+        if (role === "assistant" && window.Q2DashMarkdown) {
+          var body = el("div", "q2-md-body");
+          body.innerHTML = window.Q2DashMarkdown.render(m.content || "");
+          row.appendChild(body);
+        } else {
+          row.appendChild(document.createTextNode(m.content || ""));
+        }
+        box.appendChild(row);
       }
     });
     if (nearBottom || messages.length) box.scrollTop = box.scrollHeight;

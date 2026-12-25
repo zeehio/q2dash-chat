@@ -247,7 +247,7 @@ def _assets_page() -> tuple[Any, ...]:
     head = ui.tags.head(ui.include_css(_ASSETS / "editor.css", method="inline"))
     scripts = tuple(
         ui.include_js(_ASSETS / name, method="inline")
-        for name in ("codemirror_bundle.js", "editor.js")
+        for name in ("codemirror_bundle.js", "markdown.js", "editor.js")
     )
     uploader = ui.div(
         ui.input_file(

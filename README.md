@@ -208,7 +208,8 @@ Connect admin, persistence and role notes.
   interaction suggestions (`suggestions.py`), SQL/Databricks stores, source
   registry/catalog, LLM providers, publisher/exporter, tool runtime and chat
   loop.
-- `q2dash_chat/assets/` — inlined editor CSS/JS, Canvas iframe bridge and the
+- `q2dash_chat/assets/` — inlined editor CSS/JS (including the safe Markdown
+  renderer for chat replies), Canvas iframe bridge and the
   CodeMirror 6 bundle (no CDN or Node build needed at runtime).
 - `app.py` — entrypoint (`shiny run app.py` or Connect).
 - `requirements.txt` / `requirements-local.txt` — full Connect dependencies
