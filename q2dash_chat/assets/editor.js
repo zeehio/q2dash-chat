@@ -36,6 +36,7 @@
   var busyToolTotal = 0;
   var busyVerbIndex = 0;
   var busyVerbTimer = null;
+  var busyWatchdog = null;
   var BUSY_VERBS = ["Thinking", "Planning", "Reasoning", "Reading the dashboard", "Shaping the response", "Checking details", "Connecting the dots", "Putting it together"];
   var TOOL_LABELS = {
     list_catalogs: "Listing catalogs",
@@ -105,10 +106,28 @@
     }
   }
 
+  function shinyIsConnected() {
+    try {
+      var app = window.Shiny && window.Shiny.shinyapp;
+      if (!app) return false;
+      if (typeof app.isConnected === "function") return Boolean(app.isConnected());
+      var socket = app.$socket;
+      return Boolean(socket && socket.readyState === 1);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function connectionLostMessage() {
+    setBusy(false);
+    flash("Connection to the server was lost. Reload the page and try again.", true);
+  }
+
   function setBusy(value) {
     busy = Boolean(value);
     show($("q2-busy"), busy);
     if (busyVerbTimer) { clearInterval(busyVerbTimer); busyVerbTimer = null; }
+    if (busyWatchdog) { clearInterval(busyWatchdog); busyWatchdog = null; }
     if (busy) {
       busyPhase = "starting";
       busyTool = null;
@@ -122,6 +141,11 @@
         busyVerbIndex += 1;
         updateBusyText();
       }, 1500);
+      // Never leave the blocking busy overlay up if the server went away.
+      busyWatchdog = setInterval(function () {
+        if (!busy) return;
+        if (!shinyIsConnected()) connectionLostMessage();
+      }, 2000);
     }
   }
 
@@ -145,6 +169,11 @@
 
   function sendAction(payload, opts) {
     opts = opts || {};
+    if (!shinyIsConnected()) {
+      if (busy) setBusy(false);
+      flash("Not connected to the server. Reload the page and try again.", true);
+      return;
+    }
     payload = Object.assign({}, payload);
     payload.nonce = Date.now() + "-" + Math.random().toString(36).slice(2);
     if (payload.action !== "commit_qmd" && payload.action !== "qmd_text") {
@@ -1496,6 +1525,18 @@
     window.Shiny.addCustomMessageHandler("q2dash-editor-preview", handlePreviewMessage);
     window.Shiny.addCustomMessageHandler("q2dash-editor-progress", handleProgress);
     window.Shiny.addCustomMessageHandler("q2dash-editor-export", handleExportMessage);
+    if (window.jQuery) {
+      window.jQuery(document).on("shiny:disconnected", function () {
+        if (busy || !shinyIsConnected()) connectionLostMessage();
+      });
+    } else {
+      document.addEventListener("shiny:disconnected", function () {
+        if (busy || !shinyIsConnected()) connectionLostMessage();
+      });
+    }
+    window.addEventListener("offline", function () {
+      if (busy || !shinyIsConnected()) connectionLostMessage();
+    });
   }
   registerHandlers();
 })();
