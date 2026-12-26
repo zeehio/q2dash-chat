@@ -361,7 +361,11 @@ def suggest_interactions(
                 )
                 seen_keys.add(key)
 
-    # Button action suggestions for existing parameters/selections/tabs.
+    # Button action suggestions: only for actions that add a capability not
+    # already available directly in the dashboard. Tabs are tappable, Clear
+    # selections is built in, and visible inputs already edit their params, so
+    # switch_tab / reset_selections / toggle buttons are intentionally not
+    # proposed.
     def collect_actions() -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
         for item in items:
@@ -432,14 +436,6 @@ def suggest_interactions(
 
     actions = collect_actions()
     action_types = {str(a.get("type") or "") for a in actions if isinstance(a, dict)}
-    if selections and "reset_selections" not in action_types:
-        add_button_suggestion(
-            action={"type": "reset_selections"},
-            label="Clear selections",
-            title="Add a button to clear selections",
-            summary="A button can call reset_selections so users can clear every active cross-filter at once.",
-            detail="Button action: reset_selections.",
-        )
     if params and "reset_params" not in action_types:
         add_button_suggestion(
             action={"type": "reset_params"},
@@ -448,45 +444,4 @@ def suggest_interactions(
             summary="A button can call reset_params to restore every input parameter to its default.",
             detail="Button action: reset_params.",
         )
-    for param_name, param in params.items():
-        if len(suggestions) >= max_suggestions:
-            break
-        if not isinstance(param, dict) or param.get("type") != "multi_select":
-            continue
-        choices = param.get("choices") or []
-        if not choices:
-            continue
-        value = choices[0]
-        already = any(
-            a.get("type") == "set_param" and a.get("name") == param_name and a.get("mode") == "toggle"
-            for a in actions
-            if isinstance(a, dict)
-        )
-        if already:
-            continue
-        label = str(param.get("label") or param_name)
-        add_button_suggestion(
-            action={"type": "set_param", "name": param_name, "value": value, "mode": "toggle"},
-            label=f"Toggle {value}",
-            title=f"Add a toggle button for {label}",
-            summary=f"A button can toggle {value!r} in the multi-select parameter {param_name}.",
-            detail=f"Button action: set_param name={param_name}, value={value!r}, mode=toggle.",
-        )
-    if view.get("explicit_tabs"):
-        tabs = [tab for tab in (view.get("tabs") or []) if isinstance(tab, dict)]
-        if len(tabs) >= 2:
-            existing_switch = any(
-                a.get("type") == "switch_tab" for a in actions if isinstance(a, dict)
-            )
-            if not existing_switch:
-                target = tabs[1]
-                target_id = str(target.get("id") or "")
-                target_title = str(target.get("title") or target_id)
-                add_button_suggestion(
-                    action={"type": "switch_tab", "tab": target_id},
-                    label=f"Go to {target_title}",
-                    title="Add a button to switch tabs",
-                    summary=f"A button can switch directly to the {target_title!r} tab.",
-                    detail=f"Button action: switch_tab tab={target_id!r}.",
-                )
     return suggestions

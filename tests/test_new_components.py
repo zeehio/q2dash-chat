@@ -328,6 +328,17 @@ class NewComponentEditorTests(unittest.TestCase):
         titles = " | ".join(s["title"] for s in suggestions)
         self.assertIn("Filter sales from", titles)
         self.assertIn("button", titles.lower())
+        button_actions = [
+            op["action"]["type"]
+            for s in suggestions
+            for op in s["ops"]
+            if isinstance(op, dict) and op.get("op") == "update_item" and isinstance(op.get("action"), dict)
+        ]
+        # Only genuinely new actions are proposed: no duplicate clear-selections,
+        # tab-switch or multi-select toggle buttons.
+        self.assertEqual(button_actions, ["reset_params"])
+        self.assertNotIn("switch_tab", json.dumps(suggestions))
+        self.assertNotIn("reset_selections", json.dumps(suggestions))
         ids = [s["id"] for s in suggestions]
         self.assertEqual(len(ids), len(set(ids)))
         # Each suggestion's ops apply cleanly through the bridge.
@@ -341,6 +352,51 @@ class NewComponentEditorTests(unittest.TestCase):
                 text = result["text"]
             info = self.service.bridge.inspect(text, self.service.work_base(self.editor.dashboard))
             self.assertTrue(info.get("valid"), (suggestion["id"], info.get("diagnostics")))
+
+    def test_interaction_suggestions_never_propose_redundant_tab_switch_button(self):
+        qmd = """---
+title: "Tabs"
+sources:
+  local: { ggsql_uri: "sqlite://:memory:" }
+models:
+  sales:
+    sql: "SELECT region, revenue FROM sales"
+---
+
+::: {.tabs}
+::: {.tab id="one" title="One"}
+```{ggsql}
+#| id: p1
+#| col: 1
+#| row: 1
+#| w: 6
+#| h: 4
+SELECT region, revenue FROM {{models.sales}} VISUALISE region AS x, revenue AS y DRAW bar
+```
+:::
+::: {.tab id="two" title="Two"}
+```{ggsql}
+#| id: p2
+#| col: 1
+#| row: 1
+#| w: 6
+#| h: 4
+SELECT region, revenue FROM {{models.sales}} VISUALISE region AS x, revenue AS y DRAW bar
+```
+:::
+:::
+"""
+        info = self.service.bridge.inspect(qmd, self.service.work_base(self.editor.dashboard))
+        self.assertTrue(info.get("parse_ok"), info)
+        suggestions = suggestions_mod.suggest_interactions(
+            self.service.bridge,
+            qmd,
+            self.service.work_base(self.editor.dashboard),
+            info,
+            max_suggestions=10,
+        )
+        self.assertNotIn("switch_tab", json.dumps(suggestions))
+        self.assertFalse(any("switch tabs" in str(s.get("title") or "").lower() for s in suggestions))
 
     def test_qmd_codemirror_has_reproducible_schema_yaml_source(self):
         assets = Path(__file__).resolve().parents[1] / "q2dash_chat" / "assets"
@@ -445,6 +501,10 @@ class TablePrefixTests(unittest.TestCase):
         editor_js = _load_asset("editor.js")
         self.assertIn('addCustomMessageHandler("q2dash-editor-export"', editor_js)
         self.assertIn("__q2dashExport", editor_js)
+        self.assertIn("function shinyIsConnected()", editor_js)
+        self.assertIn("busyWatchdog", editor_js)
+        self.assertIn('"shiny:disconnected"', editor_js)
+        self.assertIn('"Not connected to the server. Reload the page and try again."', editor_js)
 
     def test_sql_store_uses_prefixed_tables_and_assets(self):
         from sqlalchemy import inspect as sa_inspect, select

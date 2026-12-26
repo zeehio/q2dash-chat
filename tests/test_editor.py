@@ -502,6 +502,9 @@ class EditorFocusAndChatTests(EditorTestBase):
         system = call["messages"][0]["content"]
         self.assertIn("Editor request context", system)
         self.assertIn("Do not modify the dashboard", system)
+        self.assertIn("Do not suggest anything the dashboard already lets the viewer do directly", system)
+        self.assertIn("never suggest adding a button that switches tabs (switch_tab)", system)
+        self.assertIn("Clear selections control", system)
         self.assertNotIn("Focused editing context", system)
         tool_names = {schema["function"]["name"] for schema in call["tools"]}
         self.assertIn("q2dash_get_dashboard", tool_names)

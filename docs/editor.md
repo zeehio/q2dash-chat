@@ -408,7 +408,12 @@ The composer has a **Make suggestions** button with a small menu:
   visible user message is “Suggest ideas to improve this dashboard.” and the
   system prompt adds an editor request context asking for 3–5 concrete,
   prioritized suggestions (data/models/metrics/KPIs, chart choices, layout and
-  text, interactions/filters, validation) without modifying the dashboard.
+  text, interactions/filters, validation) without modifying the dashboard. The
+  prompt forbids suggesting anything the dashboard already lets viewers do
+  directly or any control that duplicates existing navigation, inputs,
+  selections or buttons (for example a `switch_tab` button, since tabs are
+  already tappable, a clear-selections button, or a toggle repeating a visible
+  input).
   Only read-only tools are offered (`q2dash_get_dashboard`, catalog listing,
   `describe_table`, `profile_table`, validation); mutating tools
   (`q2dash_apply_operation`, `q2dash_set_source`, `load_table_context`,
@@ -464,11 +469,12 @@ results, but it only produces proposals.
 - Add filter_by wiring from declared funnel/pivot/image selections to models
   sharing their dimensions (never an image's own selection to its
   `areas_model`).
-- Suggest declarative buttons when a clear valid target exists:
-  `reset_selections` when selections exist, `reset_params` when parameters
-  exist, a `set_param` toggle for a `multi_select` parameter with choices, and
-  `switch_tab` when there are at least two explicit tabs; never auto-suggest
-  `open_url` or static image areas; dedupe by existing button/area actions.
+- Suggest a declarative `reset_params` button when parameters exist and no such
+  action exists yet; never auto-suggest buttons that duplicate what the
+  dashboard already offers directly (`switch_tab` because tab names are
+  tappable, `reset_selections` because Clear selections is built in, or a
+  `set_param` toggle for an input the viewer can already edit), nor `open_url`
+  or static image areas; dedupe by existing button/area actions.
 - Adjust existing `filter_by`, `self` and reset settings.
 - At most three suggestions per pass.
 - Do not propose new inputs or models unless the user explicitly asks for
