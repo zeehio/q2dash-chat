@@ -216,7 +216,7 @@
     show(errBox, false);
     show(emptyBox, false);
     iframeReady = false;
-    frame.setAttribute("sandbox", msg.sandbox || "allow-scripts");
+    frame.setAttribute("sandbox", msg.sandbox || "allow-scripts allow-downloads");
     frame.setAttribute("title", msg.title || "Dashboard Canvas");
     frame.srcdoc = msg.html || "";
   }
@@ -1145,6 +1145,15 @@
     renderPreview(msg);
   }
 
+  function handleExportMessage(msg) {
+    if (!msg) return;
+    var frame = $("q2-canvas");
+    if (!frame || !frame.contentWindow) return;
+    try {
+      frame.contentWindow.postMessage(Object.assign({ __q2dashExport: true }, msg), "*");
+    } catch (_) {}
+  }
+
   // ------------------------------------------------------------------
   // Selection bar / menu actions
   // ------------------------------------------------------------------
@@ -1486,6 +1495,7 @@
     window.Shiny.addCustomMessageHandler("q2dash-editor-state", handleStateMessage);
     window.Shiny.addCustomMessageHandler("q2dash-editor-preview", handlePreviewMessage);
     window.Shiny.addCustomMessageHandler("q2dash-editor-progress", handleProgress);
+    window.Shiny.addCustomMessageHandler("q2dash-editor-export", handleExportMessage);
   }
   registerHandlers();
 })();

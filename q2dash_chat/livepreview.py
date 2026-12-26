@@ -93,7 +93,7 @@ html,body{margin:0;padding:0;background:#f4f6f8;color:#1f2933;font-family:system
 .live-content{flex:1;min-width:0}
 .content{min-width:0}
 .card,.bslib-card{background:#fff;border:1px solid #dbe2ea;border-radius:10px;padding:12px;margin-bottom:0;overflow:auto}
-.card h3{margin:0 0 8px;font-size:1rem}
+.card h3{margin:0 0 8px;font-size:1rem;padding-right:74px}
 .button-card{padding:4px;overflow:hidden}
 .dash-button{display:inline-flex;align-items:center;justify-content:center;min-width:0;font:inherit;font-weight:600;line-height:1.2;text-align:center;border-radius:6px;padding:4px 12px;cursor:pointer;border:1px solid #c9d3dd;background:#fff;color:#1f2933}
 .dash-button-primary{background:#0067a5;border-color:#0067a5;color:#fff}
@@ -104,10 +104,25 @@ html,body{margin:0;padding:0;background:#f4f6f8;color:#1f2933;font-family:system
 .dash-tab-button{border:1px solid transparent;background:transparent;padding:7px 12px;border-radius:8px 8px 0 0;cursor:pointer;font-weight:600;color:#445566}
 .dash-tab-button.active{background:#fff;border-color:#dbe2ea;border-bottom-color:#fff;color:#17212b}
 .dash-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;align-items:start}
-.grid-item{min-width:0}
+.grid-item{min-width:0;position:relative}
 [data-dash-mark]{cursor:pointer}
 svg{max-width:100%;height:auto}
 table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #dbe2ea;padding:5px 8px;text-align:left}
+.dash-export{position:absolute;top:6px;right:6px;z-index:20;font-size:.72rem;line-height:1.2}
+.dash-export-details{position:relative}
+.dash-export-toggle{list-style:none;display:inline-flex;align-items:center;gap:3px;cursor:pointer;padding:3px 7px;border:1px solid #dbe2ea;border-radius:6px;background:#fff;color:#1f2933;user-select:none;white-space:nowrap}
+.dash-export-toggle::-webkit-details-marker{display:none}
+.dash-export-toggle:hover{background:#f4f6f8}
+.dash-export-toggle:focus-visible{outline:2px solid #2563eb;outline-offset:1px}
+.dash-export-caret{font-size:.65rem}
+.dash-export-menu{position:fixed;display:grid;gap:5px;padding:5px;min-width:116px;background:#fff;color:#1f2933;border:1px solid #dbe2ea;border-radius:7px;box-shadow:0 6px 18px rgba(15,23,42,.16);z-index:1000}
+.dash-export-details:not([open]) .dash-export-menu{display:none}
+.dash-export-group{display:grid;gap:2px}
+.dash-export-group-label{padding:2px 5px 1px;font-size:.62rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#5c6b7a}
+.dash-export-item{border:0;background:transparent;text-align:left;padding:4px 6px;border-radius:4px;cursor:pointer;color:#1f2933;font:inherit}
+.dash-export-item:hover,.dash-export-item:focus-visible{background:#f4f6f8;outline:none}
+.dash-export-item:focus-visible{box-shadow:inset 0 0 0 2px #2563eb}
+.dash-export-error{position:absolute;top:calc(100% + 4px);right:0;width:max-content;max-width:280px;padding:5px 8px;border-radius:6px;background:#b42318;color:#fff;font-size:.7rem;box-shadow:0 4px 12px rgba(15,23,42,.2);z-index:1100}
 """
 
 _JS = r"""
@@ -118,6 +133,151 @@ _JS = r"""
       window.parent.Shiny.setInputValue("live_preview_event", { event: event, nonce: Date.now() + Math.random() }, { priority: "event" });
     }
   }
+  function downloadBlob(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+  function closeExportMenus(except) {
+    for (const details of document.querySelectorAll("details.dash-export-details[open]")) {
+      if (details !== except) details.removeAttribute("open");
+    }
+  }
+  function positionExportMenus() {
+    for (const details of document.querySelectorAll("details.dash-export-details[open]")) {
+      const button = details.querySelector("summary");
+      const menu = details.querySelector(".dash-export-menu");
+      if (!button || !menu) continue;
+      const rect = button.getBoundingClientRect();
+      const width = menu.offsetWidth || 116;
+      const height = menu.offsetHeight || 0;
+      let left = rect.right - width;
+      if (left < 8) left = 8;
+      let top = rect.bottom + 4;
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - 4 - height);
+      menu.style.left = left + "px";
+      menu.style.top = top + "px";
+    }
+  }
+  function showExportError(root, message) {
+    const element = root && root.querySelector("[data-dash-export-error]");
+    if (!element) return;
+    element.textContent = message;
+    element.hidden = false;
+    clearTimeout(element._dashTimer);
+    element._dashTimer = setTimeout(function () { element.hidden = true; }, 6000);
+  }
+  function clearExportError(root) {
+    const element = root && root.querySelector("[data-dash-export-error]");
+    if (element) element.hidden = true;
+  }
+  function findPlotContainer(root, component) {
+    let current = root && root.parentElement;
+    while (current) {
+      const matches = Array.from(current.querySelectorAll('[data-kind="plot"]')).filter(function (node) {
+        return node.getAttribute("data-component") === component;
+      });
+      if (matches.length === 1) return matches[0];
+      current = current.parentElement;
+    }
+    return null;
+  }
+  function cleanPlotSvg(container) {
+    const source = container && container.querySelector("svg");
+    if (!source) return null;
+    const clone = source.cloneNode(true);
+    for (const mark of clone.querySelectorAll("[data-dash-mark]")) {
+      mark.removeAttribute("data-dash-mark");
+      mark.removeAttribute("role");
+      mark.removeAttribute("tabindex");
+      mark.removeAttribute("aria-label");
+      mark.classList.remove("dash-selected", "dash-dimmed", "dash-hover-match", "dash-hover-dim");
+    }
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    return clone;
+  }
+  function rasterizeSvgToPng(svg, width, height) {
+    return new Promise(function (resolve, reject) {
+      const markup = new XMLSerializer().serializeToString(svg);
+      const url = URL.createObjectURL(new Blob([markup], { type: "image/svg+xml;charset=utf-8" }));
+      const image = new Image();
+      image.onload = function () {
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(width * 2));
+        canvas.height = Math.max(1, Math.round(height * 2));
+        const context = canvas.getContext("2d");
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        canvas.toBlob(function (blob) {
+          if (blob) resolve(blob);
+          else reject(new Error("Could not encode PNG"));
+        }, "image/png");
+      };
+      image.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error("Could not rasterise plot SVG"));
+      };
+      image.src = url;
+    });
+  }
+  const exportPending = {};
+  let exportSeq = 0;
+  window.addEventListener("message", function (event) {
+    const data = event.data;
+    if (!data || typeof data !== "object" || !data.__q2dashExport) return;
+    const pending = exportPending[data.request_id];
+    if (!pending) return;
+    delete exportPending[data.request_id];
+    if (!data.ok) {
+      pending.reject(new Error(data.error || "Export failed"));
+      return;
+    }
+    try {
+      const binary = atob(data.bytes_base64 || "");
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes], { type: data.content_type || "application/octet-stream" });
+      downloadBlob(data.filename || (pending.basename + "." + pending.format), blob);
+      pending.resolve();
+    } catch (error) {
+      pending.reject(error);
+    }
+  });
+  window.dashExportRequest = function (component, format, context) {
+    const root = context && context.root;
+    const basename = (root && root.getAttribute("data-dash-export-basename")) || "dashboard-component";
+    if (format === "png") {
+      const container = findPlotContainer(root, component);
+      if (!container) return Promise.reject(new Error("Plot is not available for export"));
+      const svg = cleanPlotSvg(container);
+      if (!svg) return Promise.reject(new Error("Plot is not available for export"));
+      const width = Number(container.getAttribute("data-width") || 900);
+      const height = Number(container.getAttribute("data-height") || 420);
+      return rasterizeSvgToPng(svg, width, height).then(function (blob) {
+        downloadBlob(basename + ".png", blob);
+      });
+    }
+    if (!(window.parent && window.parent !== window && window.parent.Shiny)) {
+      return Promise.reject(new Error("Export is not available in this view."));
+    }
+    return new Promise(function (resolve, reject) {
+      const requestId = "exp-" + (++exportSeq) + "-" + Date.now();
+      exportPending[requestId] = { resolve: resolve, reject: reject, basename: basename, format: format };
+      setTimeout(function () {
+        if (exportPending[requestId]) {
+          delete exportPending[requestId];
+          reject(new Error("Export timed out"));
+        }
+      }, 60000);
+      send({ type: "export", component: component, format: format, request_id: requestId });
+    });
+  };
   function tuplesFromValues(valuesMap, dims) {
     if (!valuesMap || !Array.isArray(dims) || dims.length === 0) return null;
     const lists = [];
@@ -199,6 +359,31 @@ _JS = r"""
   document.addEventListener("click", function (event) {
     const t = event.target;
     if (!t || !t.closest) return;
+    const exportToggle = t.closest("summary.dash-export-toggle");
+    if (exportToggle) {
+      const details = exportToggle.closest("details");
+      setTimeout(function () { closeExportMenus(details); if (details && details.open) positionExportMenus(); }, 0);
+      return;
+    }
+    const exportItem = t.closest("[data-dash-export-format]");
+    if (exportItem) {
+      const root = exportItem.closest("[data-dash-export]");
+      const component = root && root.getAttribute("data-dash-export-component");
+      const format = exportItem.getAttribute("data-dash-export-format");
+      const details = exportItem.closest("details");
+      if (details) details.removeAttribute("open");
+      event.preventDefault();
+      if (!component || !format) return;
+      clearExportError(root);
+      try {
+        Promise.resolve(window.dashExportRequest(component, format, { button: exportItem, root: root }))
+          .catch(function (error) { showExportError(root, error && error.message ? error.message : String(error)); });
+      } catch (error) {
+        showExportError(root, error && error.message ? error.message : String(error));
+      }
+      return;
+    }
+    if (!t.closest(".dash-export")) closeExportMenus(null);
     if (t.closest("[data-clear-selections]")) { send({ type: "clear_selections" }); return; }
     const selectionEl = t.closest("[data-selection][data-values]");
     if (selectionEl) {
@@ -254,10 +439,13 @@ _JS = r"""
     }
   });
   document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") closeExportMenus(null);
     const t = event.target;
     if (!t || !t.matches || !t.matches("[data-dash-mark]")) return;
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activateMark(t); }
   });
+  document.addEventListener("scroll", function () { closeExportMenus(null); }, true);
+  window.addEventListener("resize", function () { closeExportMenus(null); });
   if (window.ResizeObserver) {
     // nothing: tables render server-side
   }

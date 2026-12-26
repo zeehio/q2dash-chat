@@ -473,6 +473,20 @@ def create_app(
             editor = holder["editor"]
             if editor is None or editor.dashboard is None:
                 return
+            if event.get("type") == "export":
+                try:
+                    export_result = await asyncio.to_thread(editor.live_export, event)
+                except Exception as exc:
+                    export_result = {
+                        "ok": False,
+                        "error": str(exc),
+                        "request_id": event.get("request_id"),
+                    }
+                try:
+                    await session.send_custom_message("q2dash-editor-export", export_result)
+                except Exception:
+                    pass
+                return
             try:
                 result = editor.live_event(event)
                 if not result.get("ok"):

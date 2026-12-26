@@ -155,7 +155,7 @@ class ConfigIdentityTests(unittest.TestCase):
         self.assertEqual(local.local_user, "alice")
         self.assertEqual(local.llm_headers, {"X-Title": "q2dash-chat"})
         self.assertEqual(local.data_sources["local"].auth, "env")
-        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.3.1\n")
+        self.assertEqual(local.export_requirements, "shiny\nq2dash==0.4.1\n")
         with self.assertRaises(ConfigError):
             make_config({"Q2DASH_AUTH": "local", "Q2DASH_PUBLISHER": "none", "Q2DASH_APP_BACKEND": "sql",
                          "Q2DASH_LLM_PROVIDER": "openai_compatible", "Q2DASH_LLM_BASE_URL": "https://llm/v1",
@@ -532,6 +532,34 @@ class ServiceAgentTests(unittest.TestCase):
         self.assertIn("Live preview", doc)
         self.assertIn("live_preview_event", doc)
         self.assertIn("data-param", doc)
+
+    def test_live_preview_export_uses_session_and_renders_export_controls(self):
+        import base64
+        from q2dash_chat.livepreview import render_live_preview_document
+
+        dash = self.service.create_dashboard("alice", "Live export", "local")
+        built = self.service.live_preview_document(dash)
+        self.assertTrue(built["ok"], built)
+        self.assertIn("data-dash-export-format", built["html"])
+        component = "layout[1].children[0].children[0]"
+        result = self.service.live_preview_export(dash, component, "csv")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.bridge.live_exports[-1][1:], (component, "csv"))
+        self.assertEqual(base64.b64decode(result["bytes_base64"]).decode("utf-8"), f"export:{component}:csv\n")
+        self.assertEqual(result["filename"], f"{component}.csv")
+        self.assertIn("text/csv", result["content_type"])
+        # Invalid requests are rejected before touching a session.
+        calls = len(self.bridge.live_exports)
+        self.assertFalse(self.service.live_preview_export(dash, component, "exe")["ok"])
+        self.assertFalse(self.service.live_preview_export(dash, "", "csv")["ok"])
+        self.assertEqual(len(self.bridge.live_exports), calls)
+
+        doc = render_live_preview_document(built, "Live")
+        self.assertIn("window.dashExportRequest", doc)
+        self.assertIn("__q2dashExport", doc)
+        self.assertIn("data-dash-export-format", doc)
+        self.assertIn(".dash-export-menu{position:fixed", doc)
+        self.assertIn('type: "export"', doc)
 
     def test_preview_document_embeds_referenced_tables_and_is_bounded(self):
         dash = self.service.create_dashboard("alice", "Preview", "local")

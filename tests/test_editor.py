@@ -630,6 +630,50 @@ class EditorPreviewTests(unittest.TestCase):
         self.assertIn("main.sales", second["html"] or "")
         self.assertNotEqual(first["id"], second["id"])
         self.assertEqual(second["id"], editor.preview_payload()["id"])
+        self.assertIn("allow-downloads", second["sandbox"])
+
+    def test_live_preview_sandbox_and_export_roundtrip(self):
+        from types import SimpleNamespace
+        from q2dash_chat.models import Dashboard
+
+        class FakeService:
+            config = SimpleNamespace(preview_mode="live", data_sources={})
+
+            def live_preview_document(self, dash, headers=None, session_token=None):
+                return {
+                    "ok": True,
+                    "html": "<div class='dash-export' data-dash-export-component='plot_1'></div>",
+                    "metadata": {"params": {}, "selections": {}},
+                    "state": {"params": {}, "selections": {}},
+                }
+
+            def live_preview_export(self, dash, component_id, format, headers=None, session_token=None):
+                return {
+                    "ok": True,
+                    "bytes_base64": "Y3N2",
+                    "content_type": "text/csv; charset=utf-8",
+                    "filename": f"{component_id}.{format}",
+                }
+
+        editor = EditorSession(FakeService(), "alice", persist_debounce=0)
+        editor.dashboard = Dashboard(
+            id="d1", name="Demo", slug="demo", owner="alice", working_qmd="qmd",
+            data_source="local",
+        )
+        editor.qmd = "qmd"
+        preview = editor.preview_payload()
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview["mode"], "live")
+        self.assertIn("allow-scripts", preview["sandbox"])
+        self.assertIn("allow-same-origin", preview["sandbox"])
+        self.assertIn("allow-downloads", preview["sandbox"])
+        exported = editor.live_export({"type": "export", "component": "plot_1", "format": "csv", "request_id": "r1"})
+        self.assertTrue(exported["ok"])
+        self.assertEqual(exported["request_id"], "r1")
+        self.assertEqual(exported["filename"], "plot_1.csv")
+        # Exporting does not invalidate the preview or bump its version.
+        self.assertEqual(editor.preview_version, 0)
+        self.assertEqual(editor.preview_payload()["id"], preview["id"])
 
     def test_default_tool_round_limit_is_increased(self):
         self.assertEqual(load_config({

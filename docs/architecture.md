@@ -59,7 +59,7 @@ require `Q2DASH_AUTH=connect`.
      `load_table_context`, `describe_table`, `unpin_table`, `profile_table`
      (bounded aggregate profiling of columns: distinct/null counts, values,
      label lengths and numeric summaries; cached on the service);
-   - q2dash (installed `q2dash==0.3.1` wheel): inspect,
+   - q2dash (installed `q2dash==0.4.1` wheel): inspect,
      `q2dash_apply_operation`, `q2dash_set_source`, live validation.
    `load_table_context` pins a compact schema on the dashboard; detailed
    descriptions/comments are fetched only when requested.
@@ -240,8 +240,9 @@ rendering engine.
 - `Q2DASH_PUBLISHER=none`: Publish is hidden; `ChatService.export_bundle` saves
   and writes a Shiny bundle to `Q2DASH_EXPORT_DIR/<slug>-<version>/` using
   `q2dash.shiny_bundle_python` and `Q2DASH_EXPORT_REQUIREMENTS` (default
-  `shiny\nq2dash==0.3.1\n`). Exporting is not publishing. See
-  [ADR 0006](adr/0006-local-bundle-export.md).
+  `shiny\nq2dash==0.4.1\n`). Exporting is not publishing. See
+  [ADR 0006](adr/0006-local-bundle-export.md). Bundles include q2dash 0.4.1's
+  per-component export controls and native download handlers.
 - Before Save, Publish, Export bundle, sending a chat message or switching
   dashboards, valid pending QMD text is flushed; an unparseable QMD buffer or a
   dirty inline markdown editor blocks the action with a notice, so the app
@@ -250,14 +251,19 @@ rendering engine.
   data** switch (initial value from `Q2DASH_PREVIEW_MODE=auto|live|standalone`),
   independent of the Edit/Interact toggle:
   - **Live** keeps a native q2dash session per dashboard/source/credentials
-    (`dash_create`/`dash_render`/`dash_event` via `NativeQ2DashBridge`), renders
-    the dashboard layout with server-side controls, and forwards iframe
-    param/selection/clear events through Shiny to `dash_event`. Queries execute
-    against the real source and dialect with no row cap; the session is
-    recreated when the draft/source/token changes.
-  - **Sample** uses `q2dash.export_dashboard` inside a sandboxed iframe;
-    embedded tables are referenced/pinned only (max 1000 rows/table) and browser
-    SQL executes in SQLite. It is fast and warehouse-free but may diverge on
+    (`dash_create`/`dash_render`/`dash_event`/`dash_export` via
+    `NativeQ2DashBridge`), renders the dashboard layout with server-side
+    controls, and forwards iframe param/selection/clear events through Shiny to
+    `dash_event`. Queries execute against the real source and dialect with no
+    row cap; the session is recreated when the draft/source/token changes.
+    Component exports (q2dash 0.4.1+) request SVG/PDF/CSV/XLSX through the same
+    `live_preview_event` input (`type: "export"`) and return the file bytes as a
+    custom message; PNG is rasterised in the browser from the clean plot SVG.
+  - **Sample** uses `q2dash.export_dashboard` inside a sandboxed iframe
+    (`allow-scripts allow-downloads`); embedded tables are referenced/pinned
+    only (max 1000 rows/table), browser SQL executes in SQLite, and the offline
+    runtime's component export menus (SVG/PNG/CSV/XLSX; no offline PDF) work
+    without a server. It is fast and warehouse-free but may diverge on
     dialect-specific SQL or large tables.
 
 ## Extension points

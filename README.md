@@ -113,6 +113,13 @@ The complete behaviour specification is in
   tables (capped at 1000 rows per table, SQLite in the browser).
   `Q2DASH_PREVIEW_MODE=auto|live|standalone` sets the initial choice (`auto`:
   live for Databricks viewer sources, sample otherwise).
+- **Component exports** (q2dash 0.4.1): export menus appear on exportable
+  components in Live Preview, Sample Preview and exported/published Shiny
+  bundles. Plots export SVG/PDF/PNG; plots, tables, pivots, KPIs, gauges and
+  funnels export CSV/XLSX in the current filtered state. Live preview exports
+  run through the dashboard session (`dash_export`), Sample Preview uses the
+  offline runtime (no PDF), and QMD frontmatter `export` can disable or
+  restrict exports.
 - Explicit **Save** creates an immutable QMD version in App Files; **Publish**
   (Connect only) deploys a Shiny bundle as the viewer; **Export bundle** writes
   a Shiny bundle to `Q2DASH_EXPORT_DIR` without publishing.
@@ -213,7 +220,7 @@ Connect admin, persistence and role notes.
   CodeMirror 6 bundle (no CDN or Node build needed at runtime).
 - `app.py` — entrypoint (`shiny run app.py` or Connect).
 - `requirements.txt` / `requirements-local.txt` — full Connect dependencies
-  versus minimal local dependencies (pinned `q2dash==0.3.1`).
+  versus minimal local dependencies (pinned `q2dash==0.4.1`).
 - `manifest.databricks.json` / `manifest.no-databricks.json` — Connect
   manifest templates; copy one to `manifest.json` at deploy time.
 - `docs/editor.md` — behaviour specification for the QMD-first Canvas editor and focused chat.
@@ -234,5 +241,5 @@ python3 -m unittest discover -s tests -v
 
 The test suite uses fake LLM/catalog/publisher adapters and temporary SQLite
 databases, plus the real q2dash bridge for editor session tests; it does not
-need Databricks, Connect or network access. The q2dash 0.3.1 wheel from
+need Databricks, Connect or network access. The q2dash 0.4.1 wheel from
 `requirements-local.txt` is required.

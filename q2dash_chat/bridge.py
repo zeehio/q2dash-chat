@@ -1,6 +1,7 @@
 """Adapter around the q2dash PyPI wheel."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ class Q2DashBridge(Protocol):
     def live_metadata(self, handle: int) -> dict[str, Any]: ...
     def live_state(self, handle: int) -> dict[str, Any]: ...
     def live_event(self, handle: int, event: dict[str, Any]) -> dict[str, Any]: ...
+    def live_export(self, handle: int, component_id: str, format: str) -> dict[str, Any]: ...
 
 
 class NativeQ2DashBridge:
@@ -155,6 +157,9 @@ class NativeQ2DashBridge:
     def live_event(self, handle: int, event: dict[str, Any]) -> dict[str, Any]:
         return json.loads(self.native.dash_event(handle, json.dumps(event)))
 
+    def live_export(self, handle: int, component_id: str, format: str) -> dict[str, Any]:
+        return json.loads(self.native.dash_export(handle, component_id, format))
+
 
 class TestBridge:
     """Small deterministic bridge for tests and offline development."""
@@ -234,7 +239,20 @@ class TestBridge:
         return None
 
     def live_render(self, handle: int) -> dict[str, Any]:
-        return {"ok": True, "html": f"<div class='card'><div data-component='trend'><svg><rect data-dash-mark='0'></rect></svg></div><script type='application/json' id='dash-plot-data'>{{\"trend\":{{\"columns\":[\"region\"],\"rows\":[[\"North\"]]}}}}</script></div>"}
+        export = (
+            "<div class='dash-export' data-dash-export data-dash-export-component='trend' "
+            "data-dash-export-basename='test-trend' data-dash-export-kind='plot'>"
+            "<details class='dash-export-details'><summary class='dash-export-toggle'>Export</summary>"
+            "<div class='dash-export-menu' role='menu'>"
+            "<div class='dash-export-group'><div class='dash-export-group-label'>Image</div>"
+            "<button type='button' class='dash-export-item' data-dash-export-format='svg'>SVG</button>"
+            "<button type='button' class='dash-export-item' data-dash-export-format='pdf'>PDF</button></div>"
+            "<div class='dash-export-group'><div class='dash-export-group-label'>Data</div>"
+            "<button type='button' class='dash-export-item' data-dash-export-format='csv'>CSV</button>"
+            "<button type='button' class='dash-export-item' data-dash-export-format='xlsx'>XLSX</button></div>"
+            "</div></details><span class='dash-export-error' data-dash-export-error role='alert' hidden></span></div>"
+        )
+        return {"ok": True, "html": f"<div class='card'>{export}<div data-component='trend'><svg><rect data-dash-mark='0'></rect></svg></div><script type='application/json' id='dash-plot-data'>{{\"trend\":{{\"columns\":[\"region\"],\"rows\":[[\"North\"]]}}}}</script></div>"}
 
     def live_metadata(self, handle: int) -> dict[str, Any]:
         return {"ok": True, "selections": {"region_pick": {"from": "trend", "on": "click", "dimensions": ["region"], "mode": "toggle"}}, "params": {}}
@@ -246,6 +264,23 @@ class TestBridge:
         self.live_events = getattr(self, "live_events", [])
         self.live_events.append(event)
         return {"ok": True, "state": {"params": {}, "selections": {}}}
+
+    def live_export(self, handle: int, component_id: str, format: str) -> dict[str, Any]:
+        self.live_exports = getattr(self, "live_exports", [])
+        self.live_exports.append((handle, component_id, format))
+        payload = f"export:{component_id}:{format}\n".encode("utf-8")
+        media_type = {
+            "csv": "text/csv; charset=utf-8",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "svg": "image/svg+xml",
+            "pdf": "application/pdf",
+        }.get(format, "application/octet-stream")
+        return {
+            "ok": True,
+            "bytes_base64": base64.b64encode(payload).decode("ascii"),
+            "content_type": media_type,
+            "filename": f"{component_id}.{format}",
+        }
 
 
 def local_work_dir(prefix: str = "q2dash-chat-") -> str:

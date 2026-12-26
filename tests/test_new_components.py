@@ -431,10 +431,20 @@ class TablePrefixTests(unittest.TestCase):
         self.assertIn("dispatchAction", LIVE_JS)
         self.assertIn(".button-card{padding:4px;overflow:hidden}", LIVE_CSS)
         self.assertIn(".dash-button{", LIVE_CSS)
+        self.assertIn(".dash-export{position:absolute", LIVE_CSS)
+        self.assertIn(".dash-export-menu{position:fixed", LIVE_CSS)
+        self.assertIn("window.dashExportRequest", LIVE_JS)
+        self.assertIn("__q2dashExport", LIVE_JS)
+        self.assertIn('type: "export"', LIVE_JS)
         from q2dash_chat.editor import _load_asset
         bridge_js = _load_asset("canvas_bridge.js")
         self.assertIn(".dash-grid > .grid-item > .button-card{padding:4px;overflow:hidden;}", bridge_js)
         self.assertIn(".dash-button{display:inline-flex;", bridge_js)
+        self.assertIn("target.closest(\".dash-export\")", bridge_js)
+        self.assertIn(".dash-grid > .grid-item{position:relative;}", bridge_js)
+        editor_js = _load_asset("editor.js")
+        self.assertIn('addCustomMessageHandler("q2dash-editor-export"', editor_js)
+        self.assertIn("__q2dashExport", editor_js)
 
     def test_sql_store_uses_prefixed_tables_and_assets(self):
         from sqlalchemy import inspect as sa_inspect, select
@@ -462,3 +472,87 @@ class TablePrefixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeExportCapabilityTests(unittest.TestCase):
+    """q2dash 0.4.1 component exports flow through live preview and bundles."""
+
+    def test_live_preview_and_bundle_expose_component_exports(self):
+        import base64
+        import os
+
+        root = Path(__file__).resolve().parents[1]
+        tmp = tempfile.mkdtemp(prefix="q2dash-export-test-")
+        cfg = load_config(
+            {
+                "Q2DASH_AUTH": "local",
+                "Q2DASH_USER": "alice",
+                "Q2DASH_PUBLISHER": "none",
+                "Q2DASH_APP_BACKEND": "sql",
+                "Q2DASH_LLM_PROVIDER": "openai_compatible",
+                "Q2DASH_APP_DB_URL": f"sqlite:///{tmp}/app.sqlite",
+                "Q2DASH_APP_FILES_DIR": f"{tmp}/files",
+                "Q2DASH_LLM_BASE_URL": "https://llm.example/v1",
+                "Q2DASH_LLM_MODEL": "openai/test",
+                "Q2DASH_LLM_API_KEY": "test-key",
+                "Q2DASH_DATA_SOURCES": json.dumps(
+                    {"local": {"ggsql_uri": "sqlite:///${Q2DASH_EXAMPLE_DB}", "auth": "env"}}
+                ),
+            }
+        )
+        store = SqlAppStore(cfg.app_db_url or "", cfg.app_files_dir or "", cfg.table_prefix)
+        store.ensure_ready()
+        service = ChatService(
+            cfg,
+            store,
+            NativeQ2DashBridge(),
+            StaticDatabricksTokenProvider("token"),
+            lambda source, token: None,
+            ScriptedLlmProvider(handler=lambda messages, tools, user: None),
+            NoPublisher(),
+        )
+        dash = service.create_dashboard("alice", "Local Sales Explorer", "local")
+        qmd = (root / "examples" / "local-sqlite-openrouter" / "dashboard.qmd").read_text(encoding="utf-8")
+        dash.working_qmd = qmd
+        old_env = os.environ.get("Q2DASH_EXAMPLE_DB")
+        os.environ["Q2DASH_EXAMPLE_DB"] = str(root / "examples" / "local-sqlite-openrouter" / "source.sqlite")
+        try:
+            # Live preview: export buttons are rendered and native export returns filtered data.
+            built = service.live_preview_document(dash)
+            self.assertTrue(built.get("ok"), built)
+            self.assertIn("data-dash-export-format=\"svg\"", built["html"])
+            self.assertIn("data-dash-export-format=\"pdf\"", built["html"])
+            self.assertIn("data-dash-export-format=\"xlsx\"", built["html"])
+            exported = service.live_preview_export(dash, "region_bars", "csv", {})
+            self.assertTrue(exported.get("ok"), exported)
+            csv_text = base64.b64decode(exported["bytes_base64"]).decode("utf-8")
+            self.assertEqual(csv_text, "region,revenue\nNorth,550.0\n")
+            self.assertEqual(exported["filename"], "local-sales-explorer-region-bars.csv")
+            metric_export = service.live_preview_export(dash, "layout[1].children[0].children[0]", "csv", {})
+            self.assertTrue(metric_export.get("ok"), metric_export)
+            self.assertIn("metric,value", base64.b64decode(metric_export["bytes_base64"]).decode("utf-8"))
+
+            # Sample preview (offline HTML) ships q2dash's offline export controls/runtime.
+            dash.pinned_tables = ["sales"]
+            sample = service.preview_document(dash)
+            self.assertTrue(sample.get("ok"), sample)
+            self.assertIn("data-dash-export-format", sample["html"])
+            self.assertIn("dash-export-toggle", sample["html"])
+        finally:
+            if old_env is None:
+                os.environ.pop("Q2DASH_EXAMPLE_DB", None)
+            else:
+                os.environ["Q2DASH_EXAMPLE_DB"] = old_env
+
+        # Exported Shiny bundle wires native export downloads.
+        requirements = cfg.export_requirements
+        self.assertIn("q2dash==0.4.1", requirements)
+        bundle_dir = f"{tmp}/bundle"
+        built_bundle = NativeQ2DashBridge().bundle_python(qmd, service.work_base(dash), bundle_dir, None, requirements)
+        self.assertTrue(built_bundle.get("ok"), built_bundle)
+        app_source = Path(bundle_dir, "app.py").read_text(encoding="utf-8")
+        self.assertIn("native.dash_export", app_source)
+        self.assertIn("render.download_button", app_source)
+        self.assertIn("dash-export.js", app_source)
+        self.assertIn("data-dash-export-format", Path(bundle_dir, "www", "dash-export.js").read_text(encoding="utf-8"))
+        self.assertIn("q2dash==0.4.1", Path(bundle_dir, "requirements.txt").read_text(encoding="utf-8"))

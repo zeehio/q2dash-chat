@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.3.1\n"
+DEFAULT_EXPORT_REQUIREMENTS = "shiny\nq2dash==0.4.1\n"
 
 
 class ConfigError(ValueError):

@@ -19,6 +19,7 @@
     ".q2dash-edit-mode [data-dash-grid-item]{cursor:grab;}",
     ".dash-grid > .grid-item > .button-card{padding:4px;overflow:hidden;}",
     ".dash-button{display:inline-flex;align-items:center;justify-content:center;min-width:0;line-height:1.2;text-align:center;padding:4px 12px;}",
+    ".dash-grid > .grid-item{position:relative;}",
   ].join("\n");
 
   function post(payload) {
@@ -231,6 +232,7 @@
     if (!target || !target.closest) return;
     if (target.closest("[data-dash-tab-target]")) return;
     if (target.closest(".q2dash-edit-handle")) return;
+    if (target.closest(".dash-export")) return;
     var item = target.closest("[data-dash-path]");
     if (item) {
       event.preventDefault();

@@ -47,8 +47,9 @@ Suggestion and export requirement pins move from `q2dash==0.2.0` to `0.3.1`.
 
 ## Consequences
 
-- q2dash-chat requires `q2dash==0.3.1` (wheels, requirements, local setup and
-  exported Shiny bundle default requirements).
+- q2dash-chat requires `q2dash==0.4.1` (wheels, requirements, local setup and
+  exported Shiny bundle default requirements; initially 0.3.1, see
+  [ADR 0011](0011-component-exports-q2dash-041.md)).
 - The `dashboard_assets` table is always present; `Q2DASH_TABLE_PREFIX`
   (default empty, e.g. `q2dash_`) now prefixes all three workspace tables and
   the old per-table environment overrides are removed.

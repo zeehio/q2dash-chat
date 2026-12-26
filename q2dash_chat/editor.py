@@ -1797,7 +1797,7 @@ class EditorSession:
                 "html": cached["html"],
                 "error": cached["error"],
                 "mode": self.preview_mode,
-                "sandbox": "allow-scripts allow-same-origin" if self.preview_mode == "live" else "allow-scripts",
+                "sandbox": "allow-scripts allow-same-origin allow-downloads" if self.preview_mode == "live" else "allow-scripts allow-downloads",
                 "title": "Live dashboard preview" if self.preview_mode == "live" else "Interactive dashboard preview",
             }
         html_text: str | None = None
@@ -1825,7 +1825,7 @@ class EditorSession:
             "html": html_text,
             "error": error,
             "mode": self.preview_mode,
-            "sandbox": "allow-scripts allow-same-origin" if self.preview_mode == "live" else "allow-scripts",
+            "sandbox": "allow-scripts allow-same-origin allow-downloads" if self.preview_mode == "live" else "allow-scripts allow-downloads",
             "title": "Live dashboard preview" if self.preview_mode == "live" else "Interactive dashboard preview",
         }
 
@@ -1837,6 +1837,26 @@ class EditorSession:
         result = self.service.live_preview_event(dash, event, self.headers, self.session_token)
         if result.get("ok"):
             self.preview_version += 1
+        return result
+
+    def live_export(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Export one component from the live preview (does not change state)."""
+        request_id = request.get("request_id")
+        if self.dashboard is None:
+            return {"ok": False, "error": "no dashboard selected", "request_id": request_id}
+        dash = copy.copy(self.dashboard)
+        dash.working_qmd = self.qmd
+        result = dict(
+            self.service.live_preview_export(
+                dash,
+                str(request.get("component") or ""),
+                str(request.get("format") or ""),
+                self.headers,
+                self.session_token,
+            )
+        )
+        if request_id is not None:
+            result["request_id"] = request_id
         return result
 
     # ------------------------------------------------------------------
